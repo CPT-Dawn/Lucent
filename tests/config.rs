@@ -42,6 +42,7 @@ fn defaults() -> Config {
                 left: 64,
             },
             width: 300,
+            allow_zero_brightness: false,
         },
         theme: ThemeOverride::default(),
         rules: Vec::new(),
@@ -105,6 +106,7 @@ fn a_full_config_sets_every_field() {
         timeout = 900
         anchor = "top-center"
         width = 250
+        allow_zero_brightness = true
 
         [osd.margin]
         top = 5
@@ -151,6 +153,7 @@ fn a_full_config_sets_every_field() {
                     left: 8,
                 },
                 width: 250,
+                allow_zero_brightness: true,
             },
             theme: ThemeOverride::default(),
             rules: Vec::new(),

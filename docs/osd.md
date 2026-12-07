@@ -14,7 +14,7 @@ lucent osd mic mute              # also: up, down, show
 lucent osd brightness up [STEP]  # also: down, show
 ```
 
-`STEP` is a percentage, 5 by default. Volume goes through `wpctl` (WirePlumber), brightness through `brightnessctl`. Volume stops at 100% and brightness at 1%, so the screen never goes dark. A muted level is shown faded.
+`STEP` is a percentage, 5 by default. Volume goes through `wpctl` (WirePlumber), brightness through `brightnessctl`. Volume stops at 100% and brightness at its dimmest lit level, so the screen never goes dark unless you ask it to (see [Turning the display off](#turning-the-display-off)). A muted level is shown faded.
 
 ## Hyprland
 
@@ -93,5 +93,16 @@ width = 260
 ```
 
 The defaults are `bottom-center`, 1500 ms and a width of 300.
+
+## Turning the display off
+
+On a laptop with no display-off key, let the brightness keys do it:
+
+```toml
+[osd]
+allow_zero_brightness = true
+```
+
+`brightness down` then stops at the dimmest lit level as usual, and one more press turns the backlight off (raw 0) while the laptop keeps running; the OSD says "Display off". `brightness up` from there brings the screen back at its dimmest lit level. Whether raw 0 really darkens the panel depends on the driver; most laptop backlights do.
 
 [Back to the README](../README.md)

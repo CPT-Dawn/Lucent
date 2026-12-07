@@ -97,6 +97,11 @@ anchor = "bottom-center"
 # OSD width, in pixels.
 width = 300
 
+# Let `lucent osd brightness down` take one more step past the dimmest lit
+# level and turn the backlight off (raw 0), for laptops without a display-off
+# key. `brightness up` from there brings it back at the dimmest level.
+allow_zero_brightness = false
+
 # Distance from the screen edges, in pixels. Only the edges the anchor
 # touches matter.
 [osd.margin]

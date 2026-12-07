@@ -330,6 +330,97 @@ fn a_missing_audio_device_is_reported_with_wpctl_s_reason() {
     assert!(stderr.contains("wpctl: Node 99 not found"), "{stderr}");
 }
 
+/// Runs `lucent osd <args>` against a fake `brightnessctl` at raw `raw` of
+/// 19200, with `config` as the user's config; returns the calls it got.
+fn osd_with_fake_brightnessctl(args: &[&str], raw: u32, config: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let fake = dir.path().join("brightnessctl");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho 'intel_backlight,backlight,{raw},0%,19200'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = dir.path().join("config");
+    std::fs::create_dir_all(home.join("lucent")).unwrap();
+    std::fs::write(home.join("lucent").join("config.toml"), config).unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
+        .arg("osd")
+        .args(args)
+        .env("PATH", dir.path())
+        .env("XDG_CONFIG_HOME", &home)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/lucent-test",
+        )
+        .output()
+        .unwrap();
+    std::fs::read_to_string(&log).unwrap_or_default()
+}
+
+const OFF: &str = "osd.allow_zero_brightness = true";
+
+#[test]
+fn brightness_down_stops_at_the_dimmest_lit_level_by_default() {
+    let calls = osd_with_fake_brightnessctl(&["brightness", "down"], 1, "");
+
+    assert!(calls.contains("--min-value=1 set 5%-"), "{calls}");
+    assert!(!calls.contains("set 0"), "{calls}");
+}
+
+#[test]
+fn brightness_down_from_the_dimmest_level_turns_the_backlight_off_when_allowed() {
+    let calls = osd_with_fake_brightnessctl(&["brightness", "down"], 1, OFF);
+
+    assert!(calls.lines().any(|l| l.ends_with("set 0")), "{calls}");
+}
+
+#[test]
+fn brightness_down_above_the_dimmest_level_still_stops_there_when_allowed() {
+    let calls = osd_with_fake_brightnessctl(&["brightness", "down"], 900, OFF);
+
+    assert!(calls.contains("--min-value=1 set 5%-"), "{calls}");
+    assert!(!calls.lines().any(|l| l.ends_with("set 0")), "{calls}");
+}
+
+#[test]
+fn brightness_up_from_off_comes_back_at_the_dimmest_lit_level_when_allowed() {
+    let calls = osd_with_fake_brightnessctl(&["brightness", "up"], 0, OFF);
+
+    assert!(calls.lines().any(|l| l.ends_with("set 1")), "{calls}");
+    assert!(!calls.contains("5%+"), "{calls}");
+}
+
+#[test]
+fn brightness_up_from_off_steps_as_usual_by_default() {
+    let calls = osd_with_fake_brightnessctl(&["brightness", "up"], 0, "");
+
+    assert!(calls.contains("set 5%+"), "{calls}");
+}
+
+#[test]
+fn a_backlight_at_zero_reads_as_off() {
+    assert_eq!(
+        osd::parse_brightnessctl("intel_backlight,backlight,0,0%,19200\n"),
+        Some(Level {
+            percent: 0,
+            muted: true
+        })
+    );
+    assert_eq!(
+        osd::parse_brightnessctl("intel_backlight,backlight,1,0%,19200\n"),
+        Some(Level {
+            percent: 0,
+            muted: false
+        })
+    );
+}
+
 #[test]
 fn turning_a_popup_into_the_osd_lets_the_queue_move_up() {
     let (config, _) = Config::parse("general.max_visible = 1");
