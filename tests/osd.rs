@@ -108,6 +108,23 @@ fn an_off_state_is_faded_like_a_muted_level() {
 }
 
 #[test]
+fn an_off_state_keeps_the_rules_its_urgency_matches_and_fades() {
+    let ruled = "[[rule]]\nurgency = \"normal\"\ntheme = { summary = \"#00FF00\" }\n";
+    let shown = |config: &str, n: Notification| {
+        let (config, problems) = Config::parse(config);
+        assert_eq!(problems, []);
+        stack(&Core::with_config(config).handle(Event::Notify(n)))[0].clone()
+    };
+
+    let plain_on = shown("", state("caps", "Caps Lock on", OsdState::On));
+    let on = shown(ruled, state("caps", "Caps Lock on", OsdState::On));
+    let off = shown(ruled, state("caps", "Caps Lock off", OsdState::Off));
+
+    assert_ne!(on.theme, plain_on.theme, "the Rule applies");
+    assert_eq!(off.theme, on.theme.for_urgency(Urgency::Low));
+}
+
+#[test]
 fn the_same_tag_updates_the_osd_in_place() {
     let mut core = Core::new();
     let id = accepted(&core.handle(Event::Notify(level("volume", 40))));
@@ -278,46 +295,73 @@ fn the_osd_is_one_compact_row() {
     assert!(compact < 60, "{compact} px tall");
 }
 
-/// Paints `popup` at its own height and counts its pixels that are
-/// mostly green and mostly red.
-fn green_and_red_pixels(popup: &Popup) -> (usize, usize) {
-    let height = draw::measure(popup, None, 300);
+/// Paints `popup` with `icon` at its own height and counts its pixels
+/// that are mostly green, red, blue and magenta.
+fn colour_counts(popup: &Popup, icon: Option<&cairo::ImageSurface>) -> [usize; 4] {
+    let height = draw::measure(popup, icon, 300);
     let mut target =
         cairo::ImageSurface::create(cairo::Format::ARgb32, 300, height as i32).unwrap();
     let cr = cairo::Context::new(&target).unwrap();
-    draw::paint(&cr, popup, None, 300, height, None).unwrap();
+    draw::paint(&cr, popup, icon, 300, height, None).unwrap();
     drop(cr);
     let data = target.data().unwrap();
-    let pixels = data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| u32::from_ne_bytes(*p).to_be_bytes());
-    pixels.fold((0, 0), |(green, red), [_, r, g, b]| {
-        (
-            green + usize::from(g > 150 && r < 60 && b < 60),
-            red + usize::from(r > 150 && g < 60 && b < 60),
-        )
-    })
+    let mut counts = [0; 4];
+    for pixel in data.as_chunks::<4>().0 {
+        let [_, r, g, b] = u32::from_ne_bytes(*pixel).to_be_bytes();
+        let (hi, lo) = (|c: u8| c > 150, |c: u8| c < 60);
+        for (i, hit) in [
+            lo(r) && hi(g) && lo(b),
+            hi(r) && lo(g) && lo(b),
+            lo(r) && lo(g) && hi(b),
+            hi(r) && lo(g) && hi(b),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            counts[i] += usize::from(hit);
+        }
+    }
+    counts
+}
+
+/// An opaque magenta square icon of `side` pixels.
+fn magenta_icon(side: i32) -> cairo::ImageSurface {
+    let icon = cairo::ImageSurface::create(cairo::Format::ARgb32, side, side).unwrap();
+    let cr = cairo::Context::new(&icon).unwrap();
+    cr.set_source_rgb(1.0, 0.0, 1.0);
+    cr.paint().unwrap();
+    drop(cr);
+    icon
 }
 
 #[test]
 fn the_state_osd_is_one_row_of_icon_and_words_with_no_bar() {
     let (config, problems) = Config::parse(
         "[theme]\nbackground = \"#000000\"\nsummary = \"#00FF00\"\n\
-         progress_track = \"#FF0000\"\nprogress_fill = \"#FF0000\"\n",
+         progress_track = \"#FF0000\"\nprogress_fill = \"#0000FF\"\n",
     );
     assert_eq!(problems, []);
     let mut core = Core::with_config(config);
-    let caps =
-        stack(&core.handle(Event::Notify(state("caps", "Caps Lock on", OsdState::On))))[0].clone();
-    let volume = stack(&core.handle(Event::Notify(level("volume", 40))))[0].clone();
+    let mut osd = |n| stack(&core.handle(Event::Notify(n)))[0].clone();
+    let on = osd(state("caps", "Caps Lock on", OsdState::On));
+    let off = osd(state("caps", "Caps Lock off", OsdState::Off));
+    let volume = osd(level("volume", 40));
+    let icon = magenta_icon(24);
 
-    let (words, bar) = green_and_red_pixels(&caps);
+    let [words, bar, dot, _] = colour_counts(&on, None);
     assert!(words > 0, "the summary is drawn");
     assert_eq!(bar, 0, "no bar");
-    assert!(green_and_red_pixels(&volume).1 > 0, "a level has its bar");
-    let compact = draw::measure(&caps, None, 300);
+    assert!(dot > 0, "with no icon, a dot stands in for one");
+    let [_, _, ring, _] = colour_counts(&off, None);
+    assert!(
+        (1..dot).contains(&ring),
+        "off shows a ring: {ring} vs {dot}"
+    );
+    let [words, bar, dot, icon_pixels] = colour_counts(&on, Some(&icon));
+    assert!(words > 0 && icon_pixels > 0, "icon and words");
+    assert_eq!((bar, dot), (0, 0), "the icon replaces the dot");
+    assert!(colour_counts(&volume, None)[1] > 0, "a level has its bar");
+    let compact = draw::measure(&on, Some(&icon), 300);
     assert!(compact < 60, "{compact} px tall");
 }
 
@@ -389,6 +433,15 @@ fn osd_show_names_its_reading_under_one_tag_per_label() {
     assert_eq!(caps_off.tag(), "lucent-osd-caps-lock");
     // The same tag as `lucent osd volume`, so each replaces the other.
     assert_eq!(volume.tag(), "lucent-osd-volume");
+
+    // Lucent keeps only so much of a tag; labels that differ past it still
+    // get tags of their own, each kept whole.
+    let long = |end: &str| show(&format!("{}{end}", "x".repeat(400)), Reading::Value(1)).tag();
+    let (a, b) = (long("a"), long("b"));
+    assert_ne!(a, b);
+    for tag in [a, b] {
+        assert_eq!(lucent::core::clip_tag(&tag), tag);
+    }
 }
 
 #[test]

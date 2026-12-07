@@ -7,6 +7,9 @@
 //! tagged Notification with a `value` hint, which Lucent shows as the OSD
 //! (ADR-0004). D-Bus starts Lucent for it if it is not running. Any other
 //! daemon that honours the tag shows it as a replacing Notification.
+//!
+//! `lucent osd show` changes nothing: it shows a state (with Lucent's
+//! `x-lucent-osd-state` hint) or a level a script hands over.
 
 use std::process::Command;
 use std::time::Duration;
@@ -15,7 +18,7 @@ use dbus::arg::{PropMap, RefArg, Variant};
 use dbus::blocking::Connection;
 
 use crate::config::Config;
-use crate::core::OsdState;
+use crate::core::{MAX_TAG, OsdState};
 use crate::icon::Icons;
 
 pub const USAGE: &str = "\
@@ -87,9 +90,23 @@ impl Show {
         }
     }
 
-    /// The synchronous tag, one per label: `lucent-osd-caps-lock`.
+    /// The synchronous tag, one per label: `lucent-osd-caps-lock`. One
+    /// longer than Lucent keeps ends in a hash of the whole, so labels
+    /// that differ only past the cut still get tags of their own.
     pub fn tag(&self) -> String {
-        format!("lucent-osd-{}", self.label.to_lowercase().replace(' ', "-"))
+        let tag = format!("lucent-osd-{}", self.label.to_lowercase().replace(' ', "-"));
+        if tag.len() <= MAX_TAG {
+            return tag;
+        }
+        // FNV-1a: stable across builds, unlike std's hasher.
+        let hash = tag.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        let mut cut = MAX_TAG - 17;
+        while !tag.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}-{hash:016x}", &tag[..cut])
     }
 }
 
@@ -203,17 +220,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let usage = |e| format!("{e}\n{USAGE}");
-    let config = || {
-        crate::config::path()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map_or_else(Config::default, |text| Config::parse(&text).0)
-    };
     if args.first().map(String::as_str) == Some("show") {
-        let show = parse_show(&args[1..]).map_err(usage)?;
-        return show_reading(&show, &config());
+        return show_reading(&parse_show(&args[1..]).map_err(usage)?);
     }
     let (target, change) = parse(args).map_err(usage)?;
-    let config = config();
+    let config = crate::config::path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map_or_else(Config::default, |text| Config::parse(&text).0);
     let level = apply(target, change, &config)?;
     show(target, level, &config)
 }
@@ -484,24 +497,8 @@ fn show(target: Target, level: Level, config: &Config) -> Result<(), String> {
     )
 }
 
-/// The icon names for a state OSD with no `--icon`, best first.
-pub fn state_icons(state: OsdState) -> &'static [&'static str] {
-    match state {
-        OsdState::On => &[
-            "checkbox-checked-symbolic",
-            "object-select-symbolic",
-            "emblem-ok-symbolic",
-        ],
-        OsdState::Off => &[
-            "checkbox-symbolic",
-            "window-close-symbolic",
-            "process-stop-symbolic",
-        ],
-    }
-}
-
 /// Sends the OSD Notification for `lucent osd show`.
-fn show_reading(show: &Show, config: &Config) -> Result<(), String> {
+fn show_reading(show: &Show) -> Result<(), String> {
     let reading: (&str, Box<dyn RefArg>) = match show.reading {
         Reading::State(state) => (
             crate::dbus::OSD_STATE_HINT,
@@ -515,12 +512,8 @@ fn show_reading(show: &Show, config: &Config) -> Result<(), String> {
         ),
         Reading::Value(value) => ("value", Box::new(i32::try_from(value).unwrap_or(i32::MAX))),
     };
-    // A level needs no icon; its bar says what it is.
-    let icon = match (&show.icon, show.reading) {
-        (Some(icon), _) => icon.as_str(),
-        (None, Reading::State(state)) => icon(state_icons(state), config),
-        (None, Reading::Value(_)) => "",
-    };
+    // With none, Lucent marks a state with a dot; a level has its bar.
+    let icon = show.icon.as_deref().unwrap_or("");
     let off = show.reading == Reading::State(OsdState::Off);
     send(&show.tag(), reading, icon, &show.summary(), off)
 }

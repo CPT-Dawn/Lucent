@@ -93,7 +93,7 @@ lucent osd show --label "Volume" --value 65 --icon audio-volume-medium
 
 - `--state on|off` shows the state OSD: the icon and "Caps Lock on", with no bar. `off` is faded, like a muted level.
 - `--value N` (0 to 100) shows the level OSD, bar and number.
-- `--label` is required, and exactly one of `--state` and `--value`. `--icon` takes an icon name or path; without it a state shows a checkbox and a level no icon.
+- `--label` is required, and exactly one of `--state` and `--value`. `--icon` takes an icon name or path. A state with no icon, or one your icon theme lacks, shows a dot in its place: filled when on, a ring when off. A level with none shows no icon.
 
 Each label is its own OSD: the next `show` with the same label replaces it in place, and `--label Volume` replaces `lucent osd volume` too.
 
@@ -120,10 +120,13 @@ On Wayland the compositor owns the lock keys, so Lucent can't change them; it ca
 ```sh
 #!/bin/sh
 # usage: lucent-lock capslock "Caps Lock"  |  lucent-lock numlock "Num Lock"
-state=off
+state=
 for led in /sys/class/leds/input*::"$1"/brightness; do
-  [ "$(cat "$led" 2>/dev/null)" -gt 0 ] 2>/dev/null && state=on
+  read -r lit 2>/dev/null < "$led" || continue
+  if [ "$lit" -gt 0 ] 2>/dev/null; then state=on; else state=${state:-off}; fi
 done
+# No LED to read: say so rather than guess.
+[ -n "$state" ] || { echo "lucent-lock: no $1 LED found" >&2; exit 1; }
 exec lucent osd show --label "$2" --state "$state" --icon input-keyboard-symbolic
 ```
 

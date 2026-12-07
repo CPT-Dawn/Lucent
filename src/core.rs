@@ -792,13 +792,16 @@ impl Core {
         self.config.theme_for(n)
     }
 
-    /// The Theme for `n` as if it were low Urgency: an off state OSD fades
-    /// as a muted level does, whatever its sender asked.
+    /// The Theme for `n`, Rules matched as sent, then faded as low Urgency
+    /// fades: an off state OSD fades as a muted level does, whatever its
+    /// sender asked.
     fn faded_theme(&self, n: &Notification) -> Theme {
-        self.config.theme_for(&Notification {
-            urgency: Urgency::Low,
-            ..n.clone()
-        })
+        let theme = self.theme(n);
+        if n.urgency == Urgency::Low {
+            theme
+        } else {
+            theme.for_urgency(Urgency::Low)
+        }
     }
 
     /// The Stack as the renderer should show it, "+N more" on the last slot,
