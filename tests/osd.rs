@@ -962,6 +962,17 @@ fn a_hardware_switch_is_shown_and_turning_on_against_it_fails() {
             run.stderr
         );
     }
+    // A toggle that leaves the radio held off by its switch fails too, even
+    // from on: one device lit, another switched off.
+    let run = osd_with_fake_rfkill(&["wifi", "toggle"], &[WIFI_ON, WIFI_SWITCHED_OFF], false);
+    assert_eq!(run.changes(), ["block wlan"]);
+    assert!(run.showed("Wi-Fi off (hardware switch)"), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("error: Wi-Fi is held off by a hardware switch"),
+        "{}",
+        run.stderr
+    );
     // Off or shown, it is what was asked for: no error of its own.
     for change in ["off", "show"] {
         let run = osd_with_fake_rfkill(&["wifi", change], &[WIFI_SWITCHED_OFF, BT_ON], false);

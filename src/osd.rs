@@ -38,7 +38,7 @@ usage: lucent osd <volume|mic> <up|down> [STEP]
 STEP is a percentage, 5 by default; the keyboard backlight moves at least
 one of its levels a press. Volume needs wpctl (WirePlumber), brightness
 and the keyboard backlight need brightnessctl, and the radios rfkill
-(util-linux). Airplane mode is on when every radio is blocked.
+(util-linux). Airplane mode is on when every radio is soft-blocked.
 
 `show` changes nothing: it shows LABEL on or off, or at N percent, as a
 compositor binding or script hands it over (\"Caps Lock on\").";
@@ -585,7 +585,7 @@ pub fn parse_rfkill(out: &str) -> Option<Vec<RfkillDevice>> {
 
 /// Switches `radio` through rfkill as `change` asks, then shows the state
 /// read back. Fails with no OSD when the radio has no device, and after
-/// showing it when a hardware switch keeps it from coming on.
+/// showing it when `on` or `toggle` leaves it held off by a hardware switch.
 fn switch_radio(radio: Radio, change: Change, config: &Config) -> Result<(), String> {
     let (name, tag) = name_and_tag(Target::Radio(radio));
     let read = || {
@@ -607,7 +607,7 @@ fn switch_radio(radio: Radio, change: Change, config: &Config) -> Result<(), Str
         _ => None,
     };
     if let Some(on) = wanted {
-        // Airplane mode is on when every radio is blocked.
+        // Airplane mode is on when every radio is soft-blocked.
         let block = on == (radio == Radio::Airplane);
         let verb = if block { "block" } else { "unblock" };
         output(
@@ -627,7 +627,9 @@ fn switch_radio(radio: Radio, change: Change, config: &Config) -> Result<(), Str
         &radio_summary(radio, state),
         !on,
     );
-    if wanted == Some(true) && state == RadioState::HardwareOff {
+    // `on` and `toggle` fail whenever they leave the switch holding it off,
+    // whichever way the toggle went: a script can tell it didn't come on.
+    if matches!(change, Change::On | Change::Toggle) && state == RadioState::HardwareOff {
         let held = format!("{name} is held off by a hardware switch");
         return Err(match shown {
             Ok(()) => held,

@@ -27,9 +27,9 @@ The keyboard backlight goes through `brightnessctl` too, on the `*::kbd_backligh
 The radios go through `rfkill` (util-linux), which needs no root on a systemd system: logind lets the user at the seat switch them. They show as the state OSD, icon and words with no bar: "Wi-Fi on", "Bluetooth off", "Airplane mode on", faded when off.
 
 - `wifi` and `bluetooth` are on while any of their devices is. `toggle` blocks every device of that kind when one is on, and unblocks them all when none is.
-- `airplane` is on when every radio is blocked. `toggle` blocks them all (`rfkill block all`) when it is off, and unblocks them all when it is on.
+- `airplane` is on when every radio is blocked in software (soft-blocked); a hardware switch alone doesn't count. `toggle` blocks them all (`rfkill block all`) when it is off, and unblocks them all when it is on.
 - The OSD shows the state read back after the change, not the one asked for.
-- A radio a hardware switch holds off shows "Wi-Fi off (hardware switch)"; `on` and `toggle` then fail too, so a script can tell.
+- A radio a hardware switch holds off shows "Wi-Fi off (hardware switch)"; `on` or `toggle` that leaves it so fails too, so a script can tell.
 - With no device of that kind, the command says "no Wi-Fi device found" (for airplane mode, "no radio found") and shows nothing.
 
 ## Hyprland
