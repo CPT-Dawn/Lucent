@@ -7,6 +7,7 @@ What changed in each release of Lucent. Each version links to its GitHub release
 ### Added
 
 - `[osd] allow_zero_brightness` lets `lucent osd brightness down` turn the display backlight off, one step past the dimmest lit level. (#49)
+- `lucent osd keyboard-backlight up|down|show` shows the keyboard backlight as the OSD; each press moves at least one of its levels, and `down` reaches off. (#54)
 
 ### Changed
 
