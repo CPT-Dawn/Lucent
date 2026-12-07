@@ -4,15 +4,25 @@
 use std::time::Duration;
 
 use lucent::config::Config;
-use lucent::core::{CloseReason, Core, Effect, Event, Notification, Popup};
+use lucent::core::{CloseReason, Core, Effect, Event, Notification, OsdState, Popup, Urgency};
 use lucent::draw;
-use lucent::osd::{self, Change, Level, Target};
+use lucent::osd::{self, Change, Level, Reading, Show, Target};
 
 fn level(tag: &str, value: i64) -> Notification {
     Notification {
         app_name: "Lucent".into(),
         summary: "Volume".into(),
         value: Some(value),
+        tag: Some(tag.into()),
+        ..Default::default()
+    }
+}
+
+fn state(tag: &str, summary: &str, state: OsdState) -> Notification {
+    Notification {
+        app_name: "Lucent".into(),
+        summary: summary.into(),
+        osd_state: Some(state),
         tag: Some(tag.into()),
         ..Default::default()
     }
@@ -62,6 +72,42 @@ fn a_tagged_level_shows_as_the_osd_after_the_stack() {
 }
 
 #[test]
+fn a_tagged_state_shows_as_the_osd_with_no_level() {
+    let mut core = Core::new();
+    core.handle(Event::Notify(plain("Hello")));
+
+    let effects = core.handle(Event::Notify(state("caps", "Caps Lock on", OsdState::On)));
+    let id = accepted(&effects);
+    let shown = stack(&effects);
+
+    assert_eq!(shown.len(), 2);
+    assert!(!shown[0].osd);
+    assert_eq!((shown[1].id, shown[1].osd), (id, true));
+    assert_eq!(shown[1].state, Some(OsdState::On));
+    assert_eq!(shown[1].progress, None);
+    assert_eq!(shown[1].summary, "Caps Lock on");
+    assert!(effects.contains(&Effect::StartTimer {
+        id,
+        after: Duration::from_millis(1500),
+    }));
+}
+
+#[test]
+fn an_off_state_is_faded_like_a_muted_level() {
+    let shown = |n: Notification| stack(&Core::new().handle(Event::Notify(n)))[0].clone();
+    let muted = shown(Notification {
+        urgency: Urgency::Low,
+        ..level("volume", 0)
+    });
+
+    let off = shown(state("caps", "Caps Lock off", OsdState::Off));
+    let on = shown(state("caps", "Caps Lock on", OsdState::On));
+
+    assert_eq!(off.theme, muted.theme);
+    assert_ne!(on.theme, muted.theme);
+}
+
+#[test]
 fn the_same_tag_updates_the_osd_in_place() {
     let mut core = Core::new();
     let id = accepted(&core.handle(Event::Notify(level("volume", 40))));
@@ -71,6 +117,29 @@ fn the_same_tag_updates_the_osd_in_place() {
     assert_eq!(accepted(&effects), id);
     assert_eq!(stack(&effects)[0].progress, Some(45));
     assert!(!effects.iter().any(|e| matches!(e, Effect::Closed { .. })));
+}
+
+#[test]
+fn the_same_tag_switches_a_state_osd_in_place_and_between_forms() {
+    let mut core = Core::new();
+    let id = accepted(&core.handle(Event::Notify(state("caps", "Caps Lock on", OsdState::On))));
+
+    let off = core.handle(Event::Notify(state("caps", "Caps Lock off", OsdState::Off)));
+    assert_eq!(accepted(&off), id);
+    assert_eq!(stack(&off)[0].state, Some(OsdState::Off));
+    assert_eq!(stack(&off)[0].summary, "Caps Lock off");
+
+    // A level under the same tag takes the same OSD over, bar and all.
+    let level = core.handle(Event::Notify(level("caps", 30)));
+    assert_eq!(accepted(&level), id);
+    assert_eq!(
+        (stack(&level)[0].state, stack(&level)[0].progress),
+        (None, Some(30))
+    );
+    for effects in [off, level] {
+        assert_eq!(stack(&effects).len(), 1);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Closed { .. })));
+    }
 }
 
 #[test]
@@ -135,6 +204,18 @@ fn with_the_osd_off_a_tagged_level_is_an_ordinary_popup() {
 }
 
 #[test]
+fn with_the_osd_off_a_tagged_state_is_an_ordinary_popup() {
+    let (config, _) = Config::parse("osd.enabled = false");
+    let mut core = Core::with_config(config);
+
+    let effects = core.handle(Event::Notify(state("caps", "Caps Lock on", OsdState::On)));
+
+    let popup = &stack(&effects)[0];
+    assert_eq!((popup.osd, popup.state), (false, None));
+    assert_eq!(popup.summary, "Caps Lock on");
+}
+
+#[test]
 fn the_osd_expires_and_lets_lucent_go_idle() {
     let mut core = Core::new();
     let id = accepted(&core.handle(Event::Notify(level("volume", 40))));
@@ -195,6 +276,119 @@ fn the_osd_is_one_compact_row() {
 
     assert!(compact < draw::measure(&popup, None, 300));
     assert!(compact < 60, "{compact} px tall");
+}
+
+/// Paints `popup` at its own height and counts its pixels that are
+/// mostly green and mostly red.
+fn green_and_red_pixels(popup: &Popup) -> (usize, usize) {
+    let height = draw::measure(popup, None, 300);
+    let mut target =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, 300, height as i32).unwrap();
+    let cr = cairo::Context::new(&target).unwrap();
+    draw::paint(&cr, popup, None, 300, height, None).unwrap();
+    drop(cr);
+    let data = target.data().unwrap();
+    let pixels = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from_ne_bytes(*p).to_be_bytes());
+    pixels.fold((0, 0), |(green, red), [_, r, g, b]| {
+        (
+            green + usize::from(g > 150 && r < 60 && b < 60),
+            red + usize::from(r > 150 && g < 60 && b < 60),
+        )
+    })
+}
+
+#[test]
+fn the_state_osd_is_one_row_of_icon_and_words_with_no_bar() {
+    let (config, problems) = Config::parse(
+        "[theme]\nbackground = \"#000000\"\nsummary = \"#00FF00\"\n\
+         progress_track = \"#FF0000\"\nprogress_fill = \"#FF0000\"\n",
+    );
+    assert_eq!(problems, []);
+    let mut core = Core::with_config(config);
+    let caps =
+        stack(&core.handle(Event::Notify(state("caps", "Caps Lock on", OsdState::On))))[0].clone();
+    let volume = stack(&core.handle(Event::Notify(level("volume", 40))))[0].clone();
+
+    let (words, bar) = green_and_red_pixels(&caps);
+    assert!(words > 0, "the summary is drawn");
+    assert_eq!(bar, 0, "no bar");
+    assert!(green_and_red_pixels(&volume).1 > 0, "a level has its bar");
+    let compact = draw::measure(&caps, None, 300);
+    assert!(compact < 60, "{compact} px tall");
+}
+
+#[test]
+fn osd_show_arguments_parse() {
+    let args = |a: &[&str]| a.iter().map(|s| String::from(*s)).collect::<Vec<_>>();
+    let show = |label: &str, reading, icon: Option<&str>| Show {
+        label: label.into(),
+        reading,
+        icon: icon.map(String::from),
+    };
+    assert_eq!(
+        osd::parse_show(&args(&[
+            "--label",
+            "Caps Lock",
+            "--state",
+            "on",
+            "--icon",
+            "caps-lock"
+        ])),
+        Ok(show(
+            "Caps Lock",
+            Reading::State(OsdState::On),
+            Some("caps-lock")
+        ))
+    );
+    assert_eq!(
+        osd::parse_show(&args(&["--state", "off", "--label", "Num Lock"])),
+        Ok(show("Num Lock", Reading::State(OsdState::Off), None))
+    );
+    assert_eq!(
+        osd::parse_show(&args(&["--label", "Volume", "--value", "65"])),
+        Ok(show("Volume", Reading::Value(65), None))
+    );
+    for bad in [
+        &[][..],
+        &["--state", "on"],
+        &["--label", "Caps Lock"],
+        &["--label", "Caps Lock", "--state", "on", "--value", "5"],
+        &["--label", "Caps Lock", "--state", "maybe"],
+        &["--label", "", "--state", "on"],
+        &["--label", "Volume", "--value", "101"],
+        &["--label", "Volume", "--value", "-1"],
+        &["--label", "Volume", "--value", "loud"],
+        &["--label", "A", "--label", "B", "--state", "on"],
+        &["--label", "Caps Lock", "--state", "on", "--icon"],
+        &["--label", "Caps Lock", "--state", "on", "--colour", "red"],
+        &["--label", "Caps Lock", "on"],
+    ] {
+        assert!(osd::parse_show(&args(bad)).is_err(), "{bad:?} parsed");
+    }
+}
+
+#[test]
+fn osd_show_names_its_reading_under_one_tag_per_label() {
+    let show = |label: &str, reading| Show {
+        label: label.into(),
+        reading,
+        icon: None,
+    };
+    let caps_on = show("Caps Lock", Reading::State(OsdState::On));
+    let caps_off = show("Caps Lock", Reading::State(OsdState::Off));
+    let volume = show("Volume", Reading::Value(65));
+
+    assert_eq!(caps_on.summary(), "Caps Lock on");
+    assert_eq!(caps_off.summary(), "Caps Lock off");
+    assert_eq!(volume.summary(), "Volume 65%");
+    assert_eq!(caps_on.tag(), "lucent-osd-caps-lock");
+    assert_eq!(caps_off.tag(), "lucent-osd-caps-lock");
+    // The same tag as `lucent osd volume`, so each replaces the other.
+    assert_eq!(volume.tag(), "lucent-osd-volume");
 }
 
 #[test]
@@ -386,6 +580,10 @@ fn osd_help_lists_every_target() {
         "{help}"
     );
     assert!(help.contains("lucent osd brightness <up|down>"), "{help}");
+    assert!(
+        help.contains("lucent osd show --label LABEL (--state on|off | --value N) [--icon NAME]"),
+        "{help}"
+    );
 }
 
 #[test]

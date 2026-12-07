@@ -13,7 +13,7 @@ The on-screen rendering of a single Notification.
 _Avoid_: Window, card, bubble, toast
 
 **OSD**:
-The single compact Popup that shows a level such as volume or brightness, placed apart from the Stack. A Notification is shown as the OSD when it carries a synchronous tag and a `value` hint.
+The single compact Popup that shows a level such as volume or brightness, or a state such as Caps Lock on or off, placed apart from the Stack. A Notification is shown as the OSD when it carries a synchronous tag and either a `value` hint (a level: icon, bar and number) or Lucent's `x-lucent-osd-state` hint, `on` or `off` (a state: icon and words, no bar, faded when off).
 _Avoid_: Overlay, indicator, HUD
 
 **Tag**:
