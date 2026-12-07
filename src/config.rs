@@ -177,6 +177,10 @@ pub struct Osd {
     pub margin: Margin,
     /// OSD width in pixels.
     pub width: u32,
+    /// Whether `lucent osd brightness down` takes one more step from the
+    /// dimmest lit level to a backlight of 0, which turns the screen off on
+    /// most laptops; `up` from there brings it back at the dimmest level.
+    pub allow_zero_brightness: bool,
 }
 
 impl Default for Osd {
@@ -192,6 +196,7 @@ impl Default for Osd {
                 left: 64,
             },
             width: 300,
+            allow_zero_brightness: false,
         }
     }
 }

@@ -96,12 +96,15 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
 /// Runs `lucent osd ...`: changes the level, then shows it.
 pub fn run(args: &[String]) -> Result<(), String> {
     let (target, change) = parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
-    let level = apply(target, change)?;
-    show(target, level)
+    let config = crate::config::path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map_or_else(Config::default, |text| Config::parse(&text).0);
+    let level = apply(target, change, &config)?;
+    show(target, level, &config)
 }
 
 /// Changes the level through the tool that owns it and reads it back.
-fn apply(target: Target, change: Change) -> Result<Level, String> {
+fn apply(target: Target, change: Change, config: &Config) -> Result<Level, String> {
     match target {
         Target::Volume | Target::Mic => {
             let node = if target == Target::Volume {
@@ -129,13 +132,31 @@ fn apply(target: Target, change: Change) -> Result<Level, String> {
             volume(node)
         }
         Target::Brightness => {
-            let mut command = Command::new("brightnessctl");
-            command.args(["-m", "--class=backlight"]);
-            match change {
-                // Never all the way to off, which would blank the screen.
-                Change::Down(step) => command.args(["--min-value=1", "set", &format!("{step}%-")]),
-                Change::Up(step) => command.args(["set", &format!("{step}%+")]),
-                Change::Show | Change::Mute => &mut command,
+            let brightnessctl = || {
+                let mut command = Command::new("brightnessctl");
+                command.args(["-m", "--class=backlight"]);
+                command
+            };
+            // Off is one step past the dimmest lit level, never reached
+            // from higher up in one go, so it takes a deliberate press.
+            let raw = if config.osd.allow_zero_brightness
+                && matches!(change, Change::Up(_) | Change::Down(_))
+            {
+                let (out, err) = output(&mut brightnessctl(), "brightnessctl")?;
+                Some(raw_brightness(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))?)
+            } else {
+                None
+            };
+            let mut command = brightnessctl();
+            match (change, raw) {
+                (Change::Down(_), Some(0 | 1)) => command.args(["set", "0"]),
+                (Change::Up(_), Some(0)) => command.args(["set", "1"]),
+                // Otherwise never all the way to off, which would blank the screen.
+                (Change::Down(step), _) => {
+                    command.args(["--min-value=1", "set", &format!("{step}%-")])
+                }
+                (Change::Up(step), _) => command.args(["set", &format!("{step}%+")]),
+                (Change::Show | Change::Mute, _) => &mut command,
             };
             let (out, err) = output(&mut command, "brightnessctl")?;
             parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
@@ -201,13 +222,19 @@ pub fn parse_wpctl(out: &str) -> Option<Level> {
 }
 
 /// Reads `brightnessctl -m`, as `device,class,current,percent%,max`; with
-/// several devices, the first line.
+/// several devices, the first line. A backlight at raw 0 is off, shown as
+/// muted.
 pub fn parse_brightnessctl(out: &str) -> Option<Level> {
     let percent = out.lines().next()?.split(',').nth(3)?;
     Some(Level {
         percent: percent.strip_suffix('%')?.parse().ok()?,
-        muted: false,
+        muted: raw_brightness(out)? == 0,
     })
+}
+
+/// The raw `current` value from `brightnessctl -m`.
+fn raw_brightness(out: &str) -> Option<u32> {
+    out.lines().next()?.split(',').nth(2)?.parse().ok()
 }
 
 /// The icon names for `level` of `target`, best first. Icon themes name
@@ -244,10 +271,7 @@ pub fn icons(target: Target, level: Level) -> &'static [&'static str] {
 }
 
 /// The first of `names` the configured icon theme has, else the first.
-fn icon(names: &[&'static str]) -> &'static str {
-    let config = crate::config::path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map_or_else(Config::default, |text| Config::parse(&text).0);
+fn icon(names: &[&'static str], config: &Config) -> &'static str {
     let theme = config.theme();
     let icons = Icons::new(theme.icon_size, &theme.icon_theme);
     names
@@ -257,13 +281,15 @@ fn icon(names: &[&'static str]) -> &'static str {
 }
 
 /// Sends the OSD Notification for `level`.
-fn show(target: Target, level: Level) -> Result<(), String> {
+fn show(target: Target, level: Level, config: &Config) -> Result<(), String> {
     let (summary, tag) = match target {
         Target::Volume => ("Volume", "lucent-osd-volume"),
         Target::Mic => ("Microphone", "lucent-osd-mic"),
         Target::Brightness => ("Brightness", "lucent-osd-brightness"),
     };
-    let summary = if level.muted {
+    let summary = if level.muted && target == Target::Brightness {
+        "Display off".to_owned()
+    } else if level.muted {
         format!("{summary} muted")
     } else {
         format!("{summary} {}%", level.percent)
@@ -295,7 +321,7 @@ fn show(target: Target, level: Level) -> Result<(), String> {
             (
                 "Lucent",
                 0u32,
-                icon(icons(target, level)),
+                icon(icons(target, level), config),
                 summary,
                 "",
                 Vec::<String>::new(),

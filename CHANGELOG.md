@@ -4,6 +4,10 @@ What changed in each release of Lucent. Each version links to its GitHub release
 
 ## Unreleased
 
+### Added
+
+- `[osd] allow_zero_brightness` lets `lucent osd brightness down` turn the display backlight off, one step past the dimmest lit level. (#49)
+
 ### Changed
 
 - The README is a short landing page now; the reference lives in [docs/](docs/README.md).
