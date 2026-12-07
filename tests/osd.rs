@@ -825,17 +825,35 @@ fn osd_with_fake_rfkill(
     devices: &[(&str, &str, &str)],
     stubborn: bool,
 ) -> RfkillRun {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("calls");
-    let state = dir.path().join("state");
-    std::fs::write(&state, rfkill(devices)).unwrap();
-    // Shell builtins only: PATH holds nothing but this fake.
-    let change = if stubborn {
-        String::new()
-    } else {
-        format!(
-            r#"block|unblock)
+    let fake = FakeRfkill::new(devices, stubborn, false);
+    let out = fake.osd(args).output().unwrap();
+    RfkillRun {
+        calls: fake.calls(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// A fake `rfkill` that keeps its devices' state in a file, so a `block`
+/// sticks (unless `stubborn`), and logs each call. With `slow`, every
+/// reading takes a moment, long enough for an overlapping toggle to read too.
+struct FakeRfkill {
+    dir: tempfile::TempDir,
+    slow: bool,
+}
+
+impl FakeRfkill {
+    fn new(devices: &[(&str, &str, &str)], stubborn: bool, slow: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let state = dir.path().join("state");
+        std::fs::write(&state, rfkill(devices)).unwrap();
+        // Shell builtins only, but for `sleep` when slow.
+        let change = if stubborn {
+            String::new()
+        } else {
+            format!(
+                r#"block|unblock)
     if [ "$1" = block ]; then soft=blocked; else soft=unblocked; fi
     while read -r kind s h; do
       if [ "$2" = all ] || [ "$2" = "$kind" ]; then s=$soft; fi
@@ -844,44 +862,64 @@ fn osd_with_fake_rfkill(
     while read -r line; do echo "$line"; done < '{state}.new' > '{state}'
     ;;
   "#,
-            state = state.display()
-        )
-    };
-    std::fs::write(
-        dir.path().join("rfkill"),
-        format!(
-            "#!/bin/sh
+                state = state.display()
+            )
+        };
+        let pause = if slow { "sleep 0.5; " } else { "" };
+        std::fs::write(
+            dir.path().join("rfkill"),
+            format!(
+                "#!/bin/sh
 echo \"$*\" >> '{log}'
 case \"$1\" in
   {change}block|unblock) ;;
-  *) while read -r line; do echo \"$line\"; done < '{state}' ;;
+  *) {pause}while read -r line; do echo \"$line\"; done < '{state}' ;;
 esac
 ",
-            log = log.display(),
-            state = state.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        dir.path().join("rfkill"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
-        .arg("osd")
-        .args(args)
-        .env("PATH", dir.path())
-        .env("LUCENT_LOG", "debug")
-        .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/nonexistent/lucent-test",
+                log = log.display(),
+                state = state.display()
+            ),
         )
-        .output()
         .unwrap();
-    RfkillRun {
-        calls: std::fs::read_to_string(&log).unwrap_or_default(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        std::fs::set_permissions(
+            dir.path().join("rfkill"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        Self { dir, slow }
+    }
+
+    /// `lucent osd <args>`, ready to run against this fake, with debug
+    /// output on (it names the OSD sent) and `$XDG_RUNTIME_DIR` its own.
+    fn osd(&self, args: &[&str]) -> std::process::Command {
+        let path = if self.slow {
+            format!("{}:/usr/bin:/bin", self.dir.path().display())
+        } else {
+            self.dir.path().display().to_string()
+        };
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"));
+        command
+            .arg("osd")
+            .args(args)
+            .env("PATH", path)
+            .env("LUCENT_LOG", "debug")
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_RUNTIME_DIR", self.dir.path().join("runtime"))
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/lucent-test",
+            );
+        command
+    }
+
+    /// The arguments of each call `rfkill` got, one line each.
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
+    }
+
+    /// The devices' state now, as `rfkill -rn -o TYPE,SOFT,HARD` reads it.
+    fn state(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("state")).unwrap()
     }
 }
 
@@ -930,6 +968,22 @@ fn airplane_mode_blocks_and_unblocks_every_radio() {
     assert_eq!(on.changes(), ["block all"]);
     let off = osd_with_fake_rfkill(&["airplane", "off"], &[WIFI_OFF, BT_ON], false);
     assert_eq!(off.changes(), ["unblock all"]);
+}
+
+#[test]
+fn overlapping_radio_toggles_take_turns() {
+    let fake = FakeRfkill::new(&[WIFI_ON, BT_ON], false, true);
+
+    let first = fake.osd(&["wifi", "toggle"]).spawn().unwrap();
+    let second = fake.osd(&["wifi", "toggle"]).spawn().unwrap();
+    for child in [first, second] {
+        child.wait_with_output().unwrap();
+    }
+
+    // Off, then back on: never off twice.
+    let calls = fake.calls();
+    assert_eq!(calls.matches("unblock wlan").count(), 1, "{calls}");
+    assert_eq!(fake.state(), rfkill(&[WIFI_ON, BT_ON]), "{calls}");
 }
 
 #[test]
@@ -1152,6 +1206,96 @@ fn osd_with_fake_brightnessctl(args: &[&str], raw: u32, config: &str) -> String 
 
 const OFF: &str = "osd.allow_zero_brightness = true";
 
+/// A fake backlight `device` behind a fake `brightnessctl`: it keeps its
+/// raw level (of 19200) in a file, so a `set` sticks, and logs each call.
+/// Toggles run with `$XDG_RUNTIME_DIR` at `runtime()`.
+struct FakeBacklight {
+    dir: tempfile::TempDir,
+}
+
+impl FakeBacklight {
+    /// With `slow`, every reading takes a moment, long enough for an
+    /// overlapping toggle to read too.
+    fn new(device: &str, raw: u32, slow: bool) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("raw"), raw.to_string()).unwrap();
+        let pause = if slow { "sleep 0.5" } else { ":" };
+        std::fs::write(
+            path.join("brightnessctl"),
+            format!(
+                "#!/bin/sh\n\
+                 cd '{}'\n\
+                 echo \"$*\" >> calls\n\
+                 for a; do last=$a; done\n\
+                 case \"$*\" in *' set '*) echo \"$last\" > raw ;; *) {pause} ;; esac\n\
+                 read now < raw\n\
+                 echo \"{device},backlight,$now,0%,19200\"\n",
+                path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            path.join("brightnessctl"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::create_dir_all(path.join("runtime").join("lucent")).unwrap();
+        Self { dir }
+    }
+
+    fn runtime(&self) -> std::path::PathBuf {
+        self.dir.path().join("runtime")
+    }
+
+    /// `lucent osd brightness toggle`, ready to run against this backlight.
+    fn toggle(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"));
+        command
+            .args(["osd", "brightness", "toggle"])
+            // The fake first; `sleep` from the system.
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", self.dir.path().display()),
+            )
+            .env("XDG_CONFIG_HOME", self.dir.path().join("config"))
+            .env("XDG_RUNTIME_DIR", self.runtime())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/lucent-test",
+            );
+        command
+    }
+
+    /// The arguments of each call `brightnessctl` got, one line each.
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("calls")).unwrap_or_default()
+    }
+
+    /// The raw level the backlight is at now.
+    fn raw(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("raw"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// The saved levels in `$XDG_RUNTIME_DIR/lucent/`, by file name.
+    fn saved(&self) -> std::collections::BTreeMap<String, String> {
+        std::fs::read_dir(self.runtime().join("lucent"))
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let text = std::fs::read_to_string(&path).ok()?;
+                name.starts_with("brightness-")
+                    .then(|| (name, text.trim().to_owned()))
+            })
+            .collect()
+    }
+}
+
 /// Runs `lucent osd brightness toggle` against a fake backlight `device`
 /// at raw `raw` of 19200, with `saved` the files a toggle left in
 /// `$XDG_RUNTIME_DIR/lucent/` before; returns the calls it got and those
@@ -1161,48 +1305,12 @@ fn toggle_with_fake_brightnessctl(
     raw: u32,
     saved: &[(&str, &str)],
 ) -> (String, std::collections::BTreeMap<String, String>) {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("calls");
-    let fake = dir.path().join("brightnessctl");
-    std::fs::write(
-        &fake,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{device},backlight,{raw},0%,19200'\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let runtime = dir.path().join("runtime");
-    let store = runtime.join("lucent");
-    std::fs::create_dir_all(&store).unwrap();
+    let backlight = FakeBacklight::new(device, raw, false);
     for (name, text) in saved {
-        std::fs::write(store.join(name), text).unwrap();
+        std::fs::write(backlight.runtime().join("lucent").join(name), text).unwrap();
     }
-    std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
-        .args(["osd", "brightness", "toggle"])
-        .env("PATH", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env("XDG_RUNTIME_DIR", &runtime)
-        .env(
-            "DBUS_SESSION_BUS_ADDRESS",
-            "unix:path=/nonexistent/lucent-test",
-        )
-        .output()
-        .unwrap();
-    let files = std::fs::read_dir(&store)
-        .unwrap()
-        .map(|entry| {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            (
-                name,
-                std::fs::read_to_string(&path).unwrap().trim().to_owned(),
-            )
-        })
-        .collect();
-    (std::fs::read_to_string(&log).unwrap_or_default(), files)
+    backlight.toggle().output().unwrap();
+    (backlight.calls(), backlight.saved())
 }
 
 #[test]
@@ -1269,6 +1377,83 @@ fn brightness_toggle_ignores_a_saved_level_above_the_backlight_s_max() {
 
     assert!(calls.lines().any(|l| l.ends_with("set 1")), "{calls}");
     assert!(!calls.contains("set 19201"), "{calls}");
+}
+
+#[test]
+fn brightness_toggle_leaves_the_display_on_when_its_level_cannot_be_saved() {
+    let backlight = FakeBacklight::new("intel_backlight", 9000, false);
+    // A directory where the saved level goes: the save fails.
+    std::fs::create_dir(
+        backlight
+            .runtime()
+            .join("lucent")
+            .join("brightness-intel_backlight"),
+    )
+    .unwrap();
+
+    let out = backlight.toggle().output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        !backlight.calls().contains(" set "),
+        "{}",
+        backlight.calls()
+    );
+    assert_eq!(backlight.raw(), "9000");
+    assert!(
+        stderr.contains("could not save the display's level"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn brightness_toggle_leaves_the_display_on_with_no_runtime_dir() {
+    let backlight = FakeBacklight::new("intel_backlight", 9000, false);
+
+    let out = backlight
+        .toggle()
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        !backlight.calls().contains(" set "),
+        "{}",
+        backlight.calls()
+    );
+    assert!(stderr.contains("XDG_RUNTIME_DIR"), "{stderr}");
+}
+
+#[test]
+fn brightness_toggle_with_no_runtime_dir_still_wakes_an_off_display() {
+    let backlight = FakeBacklight::new("intel_backlight", 0, false);
+
+    backlight
+        .toggle()
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+
+    assert_eq!(backlight.raw(), "1", "{}", backlight.calls());
+}
+
+#[test]
+fn overlapping_brightness_toggles_take_turns() {
+    let backlight = FakeBacklight::new("intel_backlight", 9000, true);
+
+    let first = backlight.toggle().spawn().unwrap();
+    let second = backlight.toggle().spawn().unwrap();
+    for child in [first, second] {
+        child.wait_with_output().unwrap();
+    }
+
+    // Off, then back on at the level it had: never off twice.
+    let calls = backlight.calls();
+    assert_eq!(calls.matches(" set 0").count(), 1, "{calls}");
+    assert_eq!(backlight.raw(), "9000", "{calls}");
 }
 
 #[test]

@@ -366,8 +366,20 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
 
 /// Turns a lit display off, saving its raw level, or one at raw 0 back on
 /// at the saved level (the dimmest lit level when none fits). Whatever
-/// `allow_zero_brightness` says: a toggle is an explicit request.
+/// `allow_zero_brightness` says: a toggle is an explicit request. A level
+/// that can't be saved leaves the display on and fails the command, since
+/// the next toggle could not bring it back.
 fn toggle_brightness(brightnessctl: impl Fn() -> Command) -> Result<Level, String> {
+    let store = runtime_store();
+    // Held until the toggle is done: overlapping toggles read, decide and
+    // set in turn, so two quick presses never both see a lit display and
+    // both turn it off. With no store there is nothing to save, so a lit
+    // display stays on below and the only change left (waking at the
+    // dimmest lit level) is the same whichever press goes first.
+    let _lock = store
+        .as_deref()
+        .map(|store| lock_toggles(store, "brightness"))
+        .transpose()?;
     let (out, err) = output(&mut brightnessctl(), "brightnessctl")?;
     let bad = || unreadable("brightnessctl", &out, &err);
     let device = out
@@ -377,11 +389,19 @@ fn toggle_brightness(brightnessctl: impl Fn() -> Command) -> Result<Level, Strin
         .ok_or_else(bad)?;
     let raw = raw_brightness(&out).ok_or_else(bad)?;
     let max = raw_max(&out).ok_or_else(bad)?;
-    let saved = saved_brightness_path(device);
+    let saved = store
+        .as_deref()
+        .and_then(|store| saved_brightness_path(store, device));
     let set = if raw > 0 {
-        if let Some(path) = &saved {
-            crate::ids::write_number(path, raw);
-        }
+        let cannot = |why: &dyn std::fmt::Display| {
+            format!("could not save the display's level, so it stays on: {why}")
+        };
+        let path = saved.as_deref().ok_or_else(|| match &store {
+            None => cannot(&"XDG_RUNTIME_DIR is not set"),
+            Some(_) => cannot(&format!("{device:?} is not a file name")),
+        })?;
+        crate::ids::save_number(path, raw)
+            .map_err(|e| cannot(&format!("{}: {e}", path.display())))?;
         0
     } else {
         saved
@@ -399,19 +419,38 @@ fn toggle_brightness(brightnessctl: impl Fn() -> Command) -> Result<Level, Strin
     parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
 }
 
-/// Where a toggle saves `device`'s lit level: `$XDG_RUNTIME_DIR/lucent/`,
-/// so it is per user and gone after a reboot. `None` without that
-/// directory, or for a device name that is not a plain file name.
-fn saved_brightness_path(device: &str) -> Option<std::path::PathBuf> {
+/// Where toggles keep their locks and the displays' lit levels:
+/// `$XDG_RUNTIME_DIR/lucent/`, so per user and gone after a reboot. `None`
+/// without that directory.
+fn runtime_store() -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+    Some(std::path::PathBuf::from(dir).join("lucent"))
+}
+
+/// Where a toggle saves `device`'s lit level in `store`. `None` for a
+/// device name that is not a plain file name.
+fn saved_brightness_path(store: &std::path::Path, device: &str) -> Option<std::path::PathBuf> {
     if device.is_empty() || device.contains(['/', '\0']) {
         return None;
     }
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
-    Some(
-        std::path::PathBuf::from(dir)
-            .join("lucent")
-            .join(format!("brightness-{device}")),
-    )
+    Some(store.join(format!("brightness-{device}")))
+}
+
+/// Takes the lock every toggle of `what` holds, `<what>.lock` in `store`
+/// (no device's `brightness-<device>`), waiting for one that holds it; it
+/// goes when the file is dropped.
+fn lock_toggles(store: &std::path::Path, what: &str) -> Result<std::fs::File, String> {
+    let path = store.join(format!("{what}.lock"));
+    std::fs::create_dir_all(store)
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+        })
+        .and_then(|file| file.lock().map(|()| file))
+        .map_err(|e| format!("could not lock {}: {e}", path.display()))
 }
 
 /// The volume of `node`, read back from `wpctl get-volume`.
@@ -598,6 +637,13 @@ fn switch_radio(radio: Radio, change: Change, config: &Config) -> Result<(), Str
             Radio::Airplane => "no radio found".to_owned(),
             _ => format!("no {name} device found"),
         })
+    };
+    // Overlapping toggles read and switch in turn, as the display's do
+    // (`toggle_brightness`), so two quick presses never both switch the
+    // same way. One lock for every radio: airplane mode switches them all.
+    let _lock = match (change, runtime_store()) {
+        (Change::Toggle, Some(store)) => Some(lock_toggles(&store, "radio")?),
+        _ => None,
     };
     let before = read()?;
     let wanted = match change {
