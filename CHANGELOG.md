@@ -9,6 +9,7 @@ What changed in each release of Lucent. Each version links to its GitHub release
 - `[osd] allow_zero_brightness` lets `lucent osd brightness down` turn the display backlight off, one step past the dimmest lit level. (#49)
 - `lucent osd keyboard-backlight up|down|show` shows the keyboard backlight as the OSD; each press moves at least one of its levels, and `down` reaches off. (#54)
 - `lucent osd show --label L (--state on|off | --value N) [--icon NAME]` shows what a script or compositor binding hands over, such as Caps Lock, with ready-made Caps and Num Lock bindings in [docs/osd.md](docs/osd.md). `--state` brings a new state OSD: icon and "Caps Lock on", no bar, faded when off; `notify-send` users ask for it with the `x-lucent-osd-state` hint. (#52)
+- `lucent osd brightness toggle` turns the display off and back on at the level it had, with or without `allow_zero_brightness`. (#55)
 
 ### Changed
 

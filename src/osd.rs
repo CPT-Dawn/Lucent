@@ -26,6 +26,7 @@ usage: lucent osd <volume|mic> <up|down> [STEP]
        lucent osd <volume|mic> <mute|show>
        lucent osd brightness <up|down> [STEP]
        lucent osd brightness show
+       lucent osd brightness toggle
        lucent osd keyboard-backlight <up|down> [STEP]
        lucent osd keyboard-backlight show
        lucent osd show --label LABEL (--state on|off | --value N) [--icon NAME]
@@ -59,6 +60,8 @@ pub enum Change {
     Mute,
     /// Leave it, just show it.
     Show,
+    /// Turn the display off, or back on at its saved level; brightness only.
+    Toggle,
 }
 
 /// A level, read back after the change.
@@ -191,12 +194,13 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
         Some("down" | "lower") => Change::Down(step()?),
         Some("mute") if matches!(target, Target::Volume | Target::Mic) => Change::Mute,
         Some("show") => Change::Show,
+        Some("toggle") if target == Target::Brightness => Change::Toggle,
         Some(other) => return Err(format!("unknown change `{other}`")),
         None => return Err("up, down, mute or show?".into()),
     };
     let extra = match change {
         Change::Up(_) | Change::Down(_) => 3,
-        Change::Mute | Change::Show => 2,
+        Change::Mute | Change::Show | Change::Toggle => 2,
     };
     if args.len() > extra {
         return Err(format!("unexpected `{}`", args[extra]));
@@ -248,7 +252,7 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
                 }
                 Change::Down(step) => wpctl(&["set-volume", node, &format!("{step}%-")])?,
                 Change::Mute => wpctl(&["set-mute", node, "toggle"])?,
-                Change::Show => {}
+                Change::Show | Change::Toggle => {}
             };
             volume(node)
         }
@@ -258,6 +262,9 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
                 command.args(["-m", "--class=backlight"]);
                 command
             };
+            if change == Change::Toggle {
+                return toggle_brightness(brightnessctl);
+            }
             // Off is one step past the dimmest lit level, never reached
             // from higher up in one go, so it takes a deliberate press.
             let raw = if config.osd.allow_zero_brightness
@@ -277,7 +284,7 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
                     command.args(["--min-value=1", "set", &format!("{step}%-")])
                 }
                 (Change::Up(step), _) => command.args(["set", &format!("{step}%+")]),
-                (Change::Show | Change::Mute, _) => &mut command,
+                (Change::Show | Change::Mute | Change::Toggle, _) => &mut command,
             };
             let (out, err) = output(&mut command, "brightnessctl")?;
             parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
@@ -300,7 +307,7 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
             };
             let (out, err) = brightnessctl(&[])?;
             let level = parse_brightnessctl(&out);
-            if matches!(change, Change::Show | Change::Mute) {
+            if matches!(change, Change::Show | Change::Mute | Change::Toggle) {
                 return level.ok_or_else(|| unreadable("brightnessctl", &out, &err));
             }
             let max = raw_max(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))?;
@@ -309,12 +316,62 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
             let set = match change {
                 Change::Up(step) => format!("{}+", keyboard_backlight_step(max, step)),
                 Change::Down(step) => format!("{}-", keyboard_backlight_step(max, step)),
-                Change::Show | Change::Mute => unreachable!("returned above"),
+                Change::Show | Change::Mute | Change::Toggle => unreachable!("returned above"),
             };
             let (out, err) = brightnessctl(&["set", &set])?;
             parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
         }
     }
+}
+
+/// Turns a lit display off, saving its raw level, or one at raw 0 back on
+/// at the saved level (the dimmest lit level when none fits). Whatever
+/// `allow_zero_brightness` says: a toggle is an explicit request.
+fn toggle_brightness(brightnessctl: impl Fn() -> Command) -> Result<Level, String> {
+    let (out, err) = output(&mut brightnessctl(), "brightnessctl")?;
+    let bad = || unreadable("brightnessctl", &out, &err);
+    let device = out
+        .lines()
+        .next()
+        .and_then(|l| l.split(',').next())
+        .ok_or_else(bad)?;
+    let raw = raw_brightness(&out).ok_or_else(bad)?;
+    let max = raw_max(&out).ok_or_else(bad)?;
+    let saved = saved_brightness_path(device);
+    let set = if raw > 0 {
+        if let Some(path) = &saved {
+            crate::ids::write_number(path, raw);
+        }
+        0
+    } else {
+        saved
+            .as_deref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|level| (1..=max).contains(level))
+            .unwrap_or(1)
+    };
+    let mut command = brightnessctl();
+    command
+        .arg(format!("--device={device}"))
+        .args(["set", &set.to_string()]);
+    let (out, err) = output(&mut command, "brightnessctl")?;
+    parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
+}
+
+/// Where a toggle saves `device`'s lit level: `$XDG_RUNTIME_DIR/lucent/`,
+/// so it is per user and gone after a reboot. `None` without that
+/// directory, or for a device name that is not a plain file name.
+fn saved_brightness_path(device: &str) -> Option<std::path::PathBuf> {
+    if device.is_empty() || device.contains(['/', '\0']) {
+        return None;
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+    Some(
+        std::path::PathBuf::from(dir)
+            .join("lucent")
+            .join(format!("brightness-{device}")),
+    )
 }
 
 /// The volume of `node`, read back from `wpctl get-volume`.

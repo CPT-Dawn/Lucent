@@ -467,6 +467,10 @@ fn osd_arguments_parse() {
         Ok((Target::Brightness, Change::Show))
     );
     assert_eq!(
+        osd::parse(&args("brightness toggle")),
+        Ok((Target::Brightness, Change::Toggle))
+    );
+    assert_eq!(
         osd::parse(&args("keyboard-backlight up")),
         Ok((Target::KeyboardBacklight, Change::Up(5)))
     );
@@ -483,6 +487,10 @@ fn osd_arguments_parse() {
         "volume",
         "brightness mute",
         "keyboard-backlight mute",
+        "volume toggle",
+        "mic toggle",
+        "keyboard-backlight toggle",
+        "brightness toggle 5",
         "keyboard-backlight up 5 6",
         "volume up 0",
         "volume up 5 6",
@@ -632,6 +640,7 @@ fn osd_help_lists_every_target() {
         "{help}"
     );
     assert!(help.contains("lucent osd brightness <up|down>"), "{help}");
+    assert!(help.contains("lucent osd brightness toggle"), "{help}");
     assert!(
         help.contains("lucent osd show --label LABEL (--state on|off | --value N) [--icon NAME]"),
         "{help}"
@@ -743,6 +752,76 @@ fn osd_with_fake_brightnessctl(args: &[&str], raw: u32, config: &str) -> String 
 }
 
 const OFF: &str = "osd.allow_zero_brightness = true";
+
+/// Runs `lucent osd brightness toggle` against a fake `intel_backlight` at
+/// raw `raw` of 19200, with `saved` as the level a toggle saved before;
+/// returns the calls it got and the level saved after.
+fn toggle_with_fake_brightnessctl(raw: u32, saved: Option<&str>) -> (String, Option<String>) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let fake = dir.path().join("brightnessctl");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho 'intel_backlight,backlight,{raw},0%,19200'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = dir.path().join("runtime");
+    let file = runtime.join("lucent").join("brightness-intel_backlight");
+    if let Some(saved) = saved {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, saved).unwrap();
+    }
+    std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
+        .args(["osd", "brightness", "toggle"])
+        .env("PATH", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/lucent-test",
+        )
+        .output()
+        .unwrap();
+    (
+        std::fs::read_to_string(&log).unwrap_or_default(),
+        std::fs::read_to_string(&file).ok(),
+    )
+}
+
+#[test]
+fn brightness_toggle_turns_a_lit_display_off_and_saves_its_level() {
+    let (calls, saved) = toggle_with_fake_brightnessctl(9000, None);
+
+    assert!(calls.lines().any(|l| l.ends_with("set 0")), "{calls}");
+    assert_eq!(saved.as_deref().map(str::trim), Some("9000"));
+}
+
+#[test]
+fn brightness_toggle_turns_an_off_display_back_on_at_its_saved_level() {
+    let (calls, _) = toggle_with_fake_brightnessctl(0, Some("9000"));
+
+    assert!(calls.lines().any(|l| l.ends_with("set 9000")), "{calls}");
+}
+
+#[test]
+fn brightness_toggle_turns_an_off_display_on_at_the_dimmest_level_with_nothing_saved() {
+    let (calls, _) = toggle_with_fake_brightnessctl(0, None);
+
+    assert!(calls.lines().any(|l| l.ends_with("set 1")), "{calls}");
+}
+
+#[test]
+fn brightness_toggle_ignores_a_saved_level_above_the_backlight_s_max() {
+    let (calls, _) = toggle_with_fake_brightnessctl(0, Some("19201"));
+
+    assert!(calls.lines().any(|l| l.ends_with("set 1")), "{calls}");
+    assert!(!calls.contains("set 19201"), "{calls}");
+}
 
 #[test]
 fn brightness_down_stops_at_the_dimmest_lit_level_by_default() {

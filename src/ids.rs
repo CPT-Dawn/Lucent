@@ -71,7 +71,7 @@ impl IdStore {
 
 /// Writes `value` to `path` through a temporary file and a rename, creating
 /// the directory if need be.
-fn write_number(path: &std::path::Path, value: u32) {
+pub(crate) fn write_number(path: &std::path::Path, value: u32) {
     let tmp = path.with_extension("tmp");
     let result = path
         .parent()
