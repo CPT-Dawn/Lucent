@@ -21,3 +21,13 @@ Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/ag
 - Lint: `cargo clippy --all-targets -- -D warnings`, again with `--features test-hooks`; `cargo fmt --check`
 - Run on the desktop: when nothing owns `org.freedesktop.Notifications` (`busctl --user status org.freedesktop.Notifications` fails), start `./target/release/lucent`, send with `notify-send`, then kill it; D-Bus activation goes back to `/usr/bin/lucent`. `lucent osd volume show` shows the OSD without changing the volume.
 - Release: bump `Cargo.toml`, `cargo update -p lucent`, turn `CHANGELOG.md`'s Unreleased section into `## [X.Y.Z] - <date>` (plus its link at the bottom), commit `chore(release): prepare for vX.Y.Z`, wait for CI, `git tag -s vX.Y.Z -m "Lucent X.Y.Z"`, push the tag, then `gh release create vX.Y.Z --title "Lucent X.Y.Z" --notes-file ...`. Publishing the release (not the tag) runs `aur-update.yml` (AUR `lucent`) and `release-bin.yml` (tarballs + AUR `lucent-bin`).
+
+<!-- factory:begin: factory init writes this section; edit outside it -->
+## Factory
+
+- Gate: `cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets --features test-hooks -- -D warnings && cargo test --locked && cargo test --locked --features test-hooks`
+- Verify: `cargo fmt --all -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets --features test-hooks -- -D warnings && cargo test --locked && cargo test --locked --features test-hooks`
+- Work is done when the gate passes. The verify is the full run: once, after review, before the push.
+- Hooks: the factory's hooks watch every tool call. A command they refuse says why: do what it says, never work around it.
+- Lab: this repo declares no stacks or devices, so it takes no devlab lease.
+<!-- factory:end -->
