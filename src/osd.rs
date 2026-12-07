@@ -267,8 +267,10 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
             }
             // Off is one step past the dimmest lit level, never reached
             // from higher up in one go, so it takes a deliberate press.
-            let raw = if config.osd.allow_zero_brightness
-                && matches!(change, Change::Up(_) | Change::Down(_))
+            // And from off (allowed here, or a toggle), `up` always comes back
+            // at the dimmest lit level, never a full step up.
+            let raw = if matches!(change, Change::Up(_))
+                || (config.osd.allow_zero_brightness && matches!(change, Change::Down(_)))
             {
                 let (out, err) = output(&mut brightnessctl(), "brightnessctl")?;
                 Some(raw_brightness(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))?)

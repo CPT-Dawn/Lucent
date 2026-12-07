@@ -70,9 +70,17 @@ impl IdStore {
 }
 
 /// Writes `value` to `path` through a temporary file and a rename, creating
-/// the directory if need be.
+/// the directory if need be. The temporary file is `.<name>.tmp`: hidden,
+/// so no other store's name (`brightness-<device>` for any device) is it.
 pub(crate) fn write_number(path: &std::path::Path, value: u32) {
-    let tmp = path.with_extension("tmp");
+    let Some(name) = path.file_name() else {
+        error!("could not save {}: no file name", path.display());
+        return;
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
     let result = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)

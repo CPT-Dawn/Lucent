@@ -753,10 +753,15 @@ fn osd_with_fake_brightnessctl(args: &[&str], raw: u32, config: &str) -> String 
 
 const OFF: &str = "osd.allow_zero_brightness = true";
 
-/// Runs `lucent osd brightness toggle` against a fake `intel_backlight` at
-/// raw `raw` of 19200, with `saved` as the level a toggle saved before;
-/// returns the calls it got and the level saved after.
-fn toggle_with_fake_brightnessctl(raw: u32, saved: Option<&str>) -> (String, Option<String>) {
+/// Runs `lucent osd brightness toggle` against a fake backlight `device`
+/// at raw `raw` of 19200, with `saved` the files a toggle left in
+/// `$XDG_RUNTIME_DIR/lucent/` before; returns the calls it got and those
+/// files after.
+fn toggle_with_fake_brightnessctl(
+    device: &str,
+    raw: u32,
+    saved: &[(&str, &str)],
+) -> (String, std::collections::BTreeMap<String, String>) {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("calls");
@@ -764,17 +769,17 @@ fn toggle_with_fake_brightnessctl(raw: u32, saved: Option<&str>) -> (String, Opt
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\necho 'intel_backlight,backlight,{raw},0%,19200'\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho '{device},backlight,{raw},0%,19200'\n",
             log.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let runtime = dir.path().join("runtime");
-    let file = runtime.join("lucent").join("brightness-intel_backlight");
-    if let Some(saved) = saved {
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, saved).unwrap();
+    let store = runtime.join("lucent");
+    std::fs::create_dir_all(&store).unwrap();
+    for (name, text) in saved {
+        std::fs::write(store.join(name), text).unwrap();
     }
     std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
         .args(["osd", "brightness", "toggle"])
@@ -787,37 +792,81 @@ fn toggle_with_fake_brightnessctl(raw: u32, saved: Option<&str>) -> (String, Opt
         )
         .output()
         .unwrap();
-    (
-        std::fs::read_to_string(&log).unwrap_or_default(),
-        std::fs::read_to_string(&file).ok(),
-    )
+    let files = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (
+                name,
+                std::fs::read_to_string(&path).unwrap().trim().to_owned(),
+            )
+        })
+        .collect();
+    (std::fs::read_to_string(&log).unwrap_or_default(), files)
 }
 
 #[test]
 fn brightness_toggle_turns_a_lit_display_off_and_saves_its_level() {
-    let (calls, saved) = toggle_with_fake_brightnessctl(9000, None);
+    let (calls, saved) = toggle_with_fake_brightnessctl("intel_backlight", 9000, &[]);
 
     assert!(calls.lines().any(|l| l.ends_with("set 0")), "{calls}");
-    assert_eq!(saved.as_deref().map(str::trim), Some("9000"));
+    assert_eq!(
+        saved.get("brightness-intel_backlight").map(String::as_str),
+        Some("9000")
+    );
+}
+
+#[test]
+fn saving_one_backlight_s_level_leaves_every_other_device_s_alone() {
+    for (device, other) in [
+        ("panel", "panel.tmp"),
+        ("dell.bl", "dell"),
+        ("dell.bl", "dell.tmp"),
+    ] {
+        let other = format!("brightness-{other}");
+        let (_, saved) = toggle_with_fake_brightnessctl(device, 9000, &[(other.as_str(), "4000")]);
+
+        assert_eq!(
+            saved
+                .get(&format!("brightness-{device}"))
+                .map(String::as_str),
+            Some("9000"),
+            "{saved:?}"
+        );
+        assert_eq!(
+            saved.get(&other).map(String::as_str),
+            Some("4000"),
+            "{saved:?}"
+        );
+    }
 }
 
 #[test]
 fn brightness_toggle_turns_an_off_display_back_on_at_its_saved_level() {
-    let (calls, _) = toggle_with_fake_brightnessctl(0, Some("9000"));
+    let (calls, _) = toggle_with_fake_brightnessctl(
+        "intel_backlight",
+        0,
+        &[("brightness-intel_backlight", "9000")],
+    );
 
     assert!(calls.lines().any(|l| l.ends_with("set 9000")), "{calls}");
 }
 
 #[test]
 fn brightness_toggle_turns_an_off_display_on_at_the_dimmest_level_with_nothing_saved() {
-    let (calls, _) = toggle_with_fake_brightnessctl(0, None);
+    let (calls, _) = toggle_with_fake_brightnessctl("intel_backlight", 0, &[]);
 
     assert!(calls.lines().any(|l| l.ends_with("set 1")), "{calls}");
 }
 
 #[test]
 fn brightness_toggle_ignores_a_saved_level_above_the_backlight_s_max() {
-    let (calls, _) = toggle_with_fake_brightnessctl(0, Some("19201"));
+    let (calls, _) = toggle_with_fake_brightnessctl(
+        "intel_backlight",
+        0,
+        &[("brightness-intel_backlight", "19201")],
+    );
 
     assert!(calls.lines().any(|l| l.ends_with("set 1")), "{calls}");
     assert!(!calls.contains("set 19201"), "{calls}");
@@ -855,10 +904,13 @@ fn brightness_up_from_off_comes_back_at_the_dimmest_lit_level_when_allowed() {
 }
 
 #[test]
-fn brightness_up_from_off_steps_as_usual_by_default() {
+fn brightness_up_from_off_comes_back_at_the_dimmest_lit_level_by_default() {
+    // A toggle reaches off whatever the config says, and `up` wakes it the
+    // same way either way.
     let calls = osd_with_fake_brightnessctl(&["brightness", "up"], 0, "");
 
-    assert!(calls.contains("set 5%+"), "{calls}");
+    assert!(calls.lines().any(|l| l.ends_with("set 1")), "{calls}");
+    assert!(!calls.contains("5%+"), "{calls}");
 }
 
 #[test]

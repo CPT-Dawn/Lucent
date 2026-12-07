@@ -13,6 +13,7 @@ What changed in each release of Lucent. Each version links to its GitHub release
 
 ### Changed
 
+- `lucent osd brightness up` from a backlight at raw 0 always comes back at the dimmest lit level, as it did with `allow_zero_brightness`, now that `toggle` can turn the display off without it. (#55)
 - The README is a short landing page now; the reference lives in [docs/](docs/README.md).
 
 ## [2.1.1] - 2026-11-09
