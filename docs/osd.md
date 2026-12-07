@@ -1,6 +1,6 @@
 # OSD
 
-Lucent's volume, microphone, brightness and keyboard backlight OSD: one compact bar at the bottom of the screen, apart from your notifications. It does the job of SwayOSD, wob or avizo with no second daemon to run. Like any Popup, the OSD starts Lucent and is gone a moment later.
+Lucent's volume, microphone, brightness, keyboard backlight and radio OSD: one compact bar at the bottom of the screen, apart from your notifications. It does the job of SwayOSD, wob or avizo with no second daemon to run. Like any Popup, the OSD starts Lucent and is gone a moment later.
 
 ![The volume OSD: a speaker icon, a mint level bar and the number 65](../assets/osd.png)
 
@@ -13,11 +13,24 @@ lucent osd volume up [STEP]      # also: down, mute, show
 lucent osd mic mute              # also: up, down, show
 lucent osd brightness up [STEP]  # also: down, show
 lucent osd keyboard-backlight up [STEP]  # also: down, show
+lucent osd wifi toggle           # also: on, off, show
+lucent osd bluetooth toggle      # also: on, off, show
+lucent osd airplane toggle       # also: on, off, show
 ```
 
 `STEP` is a percentage, 5 by default. Volume goes through `wpctl` (WirePlumber), brightness through `brightnessctl`. Volume stops at 100% and brightness at its dimmest lit level, so the screen never goes dark unless you ask it to (see [Turning the display off](#turning-the-display-off)). A muted level is shown faded.
 
 The keyboard backlight goes through `brightnessctl` too, on the `*::kbd_backlight` device. Many keyboards have only a few levels, so every press moves at least one of them, and `down` goes all the way to off ("Keyboard backlight off", faded) with nothing to configure. With no keyboard backlight, the command says "no keyboard backlight found".
+
+### Wi-Fi, Bluetooth and airplane mode
+
+The radios go through `rfkill` (util-linux), which needs no root on a systemd system: logind lets the user at the seat switch them. They show as the state OSD, icon and words with no bar: "Wi-Fi on", "Bluetooth off", "Airplane mode on", faded when off.
+
+- `wifi` and `bluetooth` are on while any of their devices is. `toggle` blocks every device of that kind when one is on, and unblocks them all when none is.
+- `airplane` is on when every radio is blocked. `toggle` blocks them all (`rfkill block all`) when it is off, and unblocks them all when it is on.
+- The OSD shows the state read back after the change, not the one asked for.
+- A radio a hardware switch holds off shows "Wi-Fi off (hardware switch)"; `on` and `toggle` then fail too, so a script can tell.
+- With no device of that kind, the command says "no Wi-Fi device found" (for airplane mode, "no radio found") and shows nothing.
 
 ## Hyprland
 
@@ -35,6 +48,9 @@ hl.bind("XF86MonBrightnessUp",   osd("brightness up"), hw)
 hl.bind("XF86MonBrightnessDown", osd("brightness down"), hw)
 hl.bind("XF86KbdBrightnessUp",   osd("keyboard-backlight up"), hw)
 hl.bind("XF86KbdBrightnessDown", osd("keyboard-backlight down"), hw)
+hl.bind("XF86WLAN",              osd("wifi toggle"), { locked = true })
+hl.bind("XF86Bluetooth",         osd("bluetooth toggle"), { locked = true })
+hl.bind("XF86RFKill",            osd("airplane toggle"), { locked = true })
 ```
 
 Hyprland 0.54 and earlier (`hyprland.conf`):
@@ -48,6 +64,9 @@ bindel = , XF86MonBrightnessUp,   exec, lucent osd brightness up
 bindel = , XF86MonBrightnessDown, exec, lucent osd brightness down
 bindel = , XF86KbdBrightnessUp,   exec, lucent osd keyboard-backlight up
 bindel = , XF86KbdBrightnessDown, exec, lucent osd keyboard-backlight down
+bindl  = , XF86WLAN,              exec, lucent osd wifi toggle
+bindl  = , XF86Bluetooth,         exec, lucent osd bluetooth toggle
+bindl  = , XF86RFKill,            exec, lucent osd airplane toggle
 ```
 
 ## Sway
@@ -61,6 +80,9 @@ bindsym --locked XF86MonBrightnessUp   exec lucent osd brightness up
 bindsym --locked XF86MonBrightnessDown exec lucent osd brightness down
 bindsym --locked XF86KbdBrightnessUp   exec lucent osd keyboard-backlight up
 bindsym --locked XF86KbdBrightnessDown exec lucent osd keyboard-backlight down
+bindsym --locked XF86WLAN              exec lucent osd wifi toggle
+bindsym --locked XF86Bluetooth         exec lucent osd bluetooth toggle
+bindsym --locked XF86RFKill            exec lucent osd airplane toggle
 ```
 
 ## niri
@@ -75,8 +97,13 @@ binds {
     XF86MonBrightnessDown allow-when-locked=true { spawn "lucent" "osd" "brightness" "down"; }
     XF86KbdBrightnessUp   allow-when-locked=true { spawn "lucent" "osd" "keyboard-backlight" "up"; }
     XF86KbdBrightnessDown allow-when-locked=true { spawn "lucent" "osd" "keyboard-backlight" "down"; }
+    XF86WLAN              allow-when-locked=true { spawn "lucent" "osd" "wifi" "toggle"; }
+    XF86Bluetooth         allow-when-locked=true { spawn "lucent" "osd" "bluetooth" "toggle"; }
+    XF86RFKill            allow-when-locked=true { spawn "lucent" "osd" "airplane" "toggle"; }
 }
 ```
+
+Some laptops switch the radios in firmware when `XF86WLAN` or `XF86RFKill` is pressed, before the compositor sees the key. There, `lucent osd wifi show` (or `airplane show`) in place of `toggle` shows the new state without switching it back.
 
 ## Coming from SwayOSD
 

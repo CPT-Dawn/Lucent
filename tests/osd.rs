@@ -6,7 +6,7 @@ use std::time::Duration;
 use lucent::config::Config;
 use lucent::core::{CloseReason, Core, Effect, Event, Notification, OsdState, Popup, Urgency};
 use lucent::draw;
-use lucent::osd::{self, Change, Level, Reading, Show, Target};
+use lucent::osd::{self, Change, Level, Radio, RadioState, Reading, Show, Target};
 
 fn level(tag: &str, value: i64) -> Notification {
     Notification {
@@ -482,6 +482,23 @@ fn osd_arguments_parse() {
         osd::parse(&args("keyboard-backlight show")),
         Ok((Target::KeyboardBacklight, Change::Show))
     );
+    for (radio, name) in [
+        (Radio::Wifi, "wifi"),
+        (Radio::Bluetooth, "bluetooth"),
+        (Radio::Airplane, "airplane"),
+    ] {
+        for (change, word) in [
+            (Change::On, "on"),
+            (Change::Off, "off"),
+            (Change::Toggle, "toggle"),
+            (Change::Show, "show"),
+        ] {
+            assert_eq!(
+                osd::parse(&args(&format!("{name} {word}"))),
+                Ok((Target::Radio(radio), change))
+            );
+        }
+    }
     for bad in [
         "",
         "volume",
@@ -495,6 +512,14 @@ fn osd_arguments_parse() {
         "volume up 0",
         "volume up 5 6",
         "bass up",
+        "wifi",
+        "wifi up",
+        "bluetooth down 5",
+        "airplane mute",
+        "wifi on 5",
+        "bluetooth toggle now",
+        "volume on",
+        "brightness off",
     ] {
         assert!(osd::parse(&args(bad)).is_err(), "{bad:?} parsed");
     }
@@ -525,6 +550,150 @@ fn wpctl_and_brightnessctl_output_is_read() {
         })
     );
     assert_eq!(osd::parse_brightnessctl("garbage"), None);
+}
+
+/// `rfkill -rn -o TYPE,SOFT,HARD` for these devices, one line each.
+fn rfkill(devices: &[(&str, &str, &str)]) -> String {
+    devices
+        .iter()
+        .map(|(kind, soft, hard)| format!("{kind} {soft} {hard}\n"))
+        .collect()
+}
+
+#[test]
+fn a_radio_is_on_while_any_of_its_devices_is_unblocked() {
+    let state = |radio, devices: &[(&str, &str, &str)]| {
+        osd::radio_state(radio, &osd::parse_rfkill(&rfkill(devices)).unwrap())
+    };
+    let laptop = [
+        ("wlan", "blocked", "unblocked"),
+        ("bluetooth", "unblocked", "unblocked"),
+        ("bluetooth", "blocked", "unblocked"),
+        ("wlan", "unblocked", "unblocked"),
+    ];
+    assert_eq!(state(Radio::Wifi, &laptop), Some(RadioState::On));
+    assert_eq!(state(Radio::Bluetooth, &laptop), Some(RadioState::On));
+    assert_eq!(state(Radio::Airplane, &laptop), Some(RadioState::Off));
+
+    let blocked = [
+        ("wlan", "blocked", "unblocked"),
+        ("bluetooth", "blocked", "unblocked"),
+        ("wlan", "blocked", "unblocked"),
+    ];
+    assert_eq!(state(Radio::Wifi, &blocked), Some(RadioState::Off));
+    assert_eq!(state(Radio::Bluetooth, &blocked), Some(RadioState::Off));
+    assert_eq!(state(Radio::Airplane, &blocked), Some(RadioState::On));
+}
+
+#[test]
+fn a_radio_held_off_by_its_hardware_switch_says_so() {
+    let state = |radio, devices: &[(&str, &str, &str)]| {
+        osd::radio_state(radio, &osd::parse_rfkill(&rfkill(devices)).unwrap())
+    };
+    // Unblocked in software, but the switch keeps it off.
+    let switched = [
+        ("wlan", "unblocked", "blocked"),
+        ("bluetooth", "unblocked", "unblocked"),
+    ];
+    assert_eq!(state(Radio::Wifi, &switched), Some(RadioState::HardwareOff));
+    assert_eq!(state(Radio::Bluetooth, &switched), Some(RadioState::On));
+    // Airplane mode is about software blocks; the switch doesn't make it on.
+    assert_eq!(state(Radio::Airplane, &switched), Some(RadioState::Off));
+
+    // One device lit is enough to be on, whatever the switch holds.
+    let mixed = [
+        ("wlan", "blocked", "blocked"),
+        ("wlan", "unblocked", "unblocked"),
+    ];
+    assert_eq!(state(Radio::Wifi, &mixed), Some(RadioState::On));
+    // Off in software and by the switch: the switch is what keeps it off.
+    let both = [
+        ("wlan", "blocked", "blocked"),
+        ("wlan", "blocked", "unblocked"),
+    ];
+    assert_eq!(state(Radio::Wifi, &both), Some(RadioState::HardwareOff));
+}
+
+#[test]
+fn a_radio_with_no_device_has_no_state() {
+    let only_bluetooth =
+        osd::parse_rfkill(&rfkill(&[("bluetooth", "unblocked", "unblocked")])).unwrap();
+    assert_eq!(osd::radio_state(Radio::Wifi, &only_bluetooth), None);
+    let none = osd::parse_rfkill("").unwrap();
+    assert_eq!(osd::radio_state(Radio::Wifi, &none), None);
+    assert_eq!(osd::radio_state(Radio::Bluetooth, &none), None);
+    assert_eq!(osd::radio_state(Radio::Airplane, &none), None);
+}
+
+#[test]
+fn a_radio_osd_names_its_state_and_its_switch() {
+    assert_eq!(osd::radio_summary(Radio::Wifi, RadioState::On), "Wi-Fi on");
+    assert_eq!(
+        osd::radio_summary(Radio::Wifi, RadioState::Off),
+        "Wi-Fi off"
+    );
+    assert_eq!(
+        osd::radio_summary(Radio::Wifi, RadioState::HardwareOff),
+        "Wi-Fi off (hardware switch)"
+    );
+    assert_eq!(
+        osd::radio_summary(Radio::Bluetooth, RadioState::On),
+        "Bluetooth on"
+    );
+    assert_eq!(
+        osd::radio_summary(Radio::Bluetooth, RadioState::HardwareOff),
+        "Bluetooth off (hardware switch)"
+    );
+    assert_eq!(
+        osd::radio_summary(Radio::Airplane, RadioState::On),
+        "Airplane mode on"
+    );
+    assert_eq!(
+        osd::radio_summary(Radio::Airplane, RadioState::Off),
+        "Airplane mode off"
+    );
+}
+
+#[test]
+fn radio_icons_follow_the_state_with_symbolic_fallbacks() {
+    assert_eq!(
+        osd::radio_icons(Radio::Wifi, true),
+        ["network-wireless", "network-wireless-symbolic"]
+    );
+    assert_eq!(
+        osd::radio_icons(Radio::Wifi, false),
+        [
+            "network-wireless-disabled",
+            "network-wireless-disabled-symbolic"
+        ]
+    );
+    assert_eq!(
+        osd::radio_icons(Radio::Bluetooth, true),
+        ["bluetooth-active", "bluetooth-active-symbolic"]
+    );
+    assert_eq!(
+        osd::radio_icons(Radio::Bluetooth, false),
+        ["bluetooth-disabled", "bluetooth-disabled-symbolic"]
+    );
+    assert_eq!(
+        osd::radio_icons(Radio::Airplane, true),
+        ["airplane-mode", "airplane-mode-symbolic"]
+    );
+    assert_eq!(
+        osd::radio_icons(Radio::Airplane, false),
+        ["airplane-mode-disabled", "airplane-mode-disabled-symbolic"]
+    );
+}
+
+#[test]
+fn unreadable_rfkill_output_is_refused() {
+    for bad in [
+        "wlan blocked\n",
+        "wlan maybe unblocked\n",
+        "TYPE SOFT HARD\n",
+    ] {
+        assert_eq!(osd::parse_rfkill(bad), None, "{bad:?} parsed");
+    }
 }
 
 #[test]
@@ -626,6 +795,221 @@ fn the_keyboard_backlight_osd_names_its_level_and_off() {
     assert!(osd::icons(kbd, at(50, false)).contains(&"display-brightness"));
 }
 
+/// What `lucent osd <args>` did against a fake `rfkill`.
+struct RfkillRun {
+    /// The arguments of each call it got, one line each.
+    calls: String,
+    /// Lucent's stderr, with debug output on, which names the OSD it sent.
+    stderr: String,
+}
+
+impl RfkillRun {
+    /// The calls that changed a block, such as `block wlan`.
+    fn changes(&self) -> Vec<&str> {
+        self.calls
+            .lines()
+            .filter(|c| c.starts_with("block") || c.starts_with("unblock"))
+            .collect()
+    }
+
+    fn showed(&self, summary: &str) -> bool {
+        self.stderr.contains(&format!("{summary:?}"))
+    }
+}
+
+/// Runs `lucent osd <args>` against a fake `rfkill` with `devices`
+/// (type, soft, hard). Its `block` and `unblock` change their soft blocks
+/// unless `stubborn`, so what Lucent reads back is what it did.
+fn osd_with_fake_rfkill(
+    args: &[&str],
+    devices: &[(&str, &str, &str)],
+    stubborn: bool,
+) -> RfkillRun {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let state = dir.path().join("state");
+    std::fs::write(&state, rfkill(devices)).unwrap();
+    // Shell builtins only: PATH holds nothing but this fake.
+    let change = if stubborn {
+        String::new()
+    } else {
+        format!(
+            r#"block|unblock)
+    if [ "$1" = block ]; then soft=blocked; else soft=unblocked; fi
+    while read -r kind s h; do
+      if [ "$2" = all ] || [ "$2" = "$kind" ]; then s=$soft; fi
+      echo "$kind $s $h"
+    done < '{state}' > '{state}.new'
+    while read -r line; do echo "$line"; done < '{state}.new' > '{state}'
+    ;;
+  "#,
+            state = state.display()
+        )
+    };
+    std::fs::write(
+        dir.path().join("rfkill"),
+        format!(
+            "#!/bin/sh
+echo \"$*\" >> '{log}'
+case \"$1\" in
+  {change}block|unblock) ;;
+  *) while read -r line; do echo \"$line\"; done < '{state}' ;;
+esac
+",
+            log = log.display(),
+            state = state.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        dir.path().join("rfkill"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
+        .arg("osd")
+        .args(args)
+        .env("PATH", dir.path())
+        .env("LUCENT_LOG", "debug")
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/lucent-test",
+        )
+        .output()
+        .unwrap();
+    RfkillRun {
+        calls: std::fs::read_to_string(&log).unwrap_or_default(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+const WIFI_ON: (&str, &str, &str) = ("wlan", "unblocked", "unblocked");
+const WIFI_OFF: (&str, &str, &str) = ("wlan", "blocked", "unblocked");
+const WIFI_SWITCHED_OFF: (&str, &str, &str) = ("wlan", "unblocked", "blocked");
+const BT_ON: (&str, &str, &str) = ("bluetooth", "unblocked", "unblocked");
+const BT_OFF: (&str, &str, &str) = ("bluetooth", "blocked", "unblocked");
+
+#[test]
+fn wifi_toggle_blocks_every_wifi_device_while_any_is_on() {
+    let run = osd_with_fake_rfkill(&["wifi", "toggle"], &[WIFI_OFF, WIFI_ON, BT_ON], false);
+    assert_eq!(run.changes(), ["block wlan"]);
+    assert!(run.showed("Wi-Fi off"), "{}", run.stderr);
+}
+
+#[test]
+fn wifi_toggle_unblocks_every_wifi_device_when_all_are_off() {
+    let run = osd_with_fake_rfkill(&["wifi", "toggle"], &[WIFI_OFF, WIFI_OFF, BT_ON], false);
+    assert_eq!(run.changes(), ["unblock wlan"]);
+    assert!(run.showed("Wi-Fi on"), "{}", run.stderr);
+}
+
+#[test]
+fn bluetooth_on_and_off_switch_only_bluetooth() {
+    let on = osd_with_fake_rfkill(&["bluetooth", "on"], &[WIFI_ON, BT_OFF], false);
+    assert_eq!(on.changes(), ["unblock bluetooth"]);
+    assert!(on.showed("Bluetooth on"), "{}", on.stderr);
+
+    let off = osd_with_fake_rfkill(&["bluetooth", "off"], &[WIFI_ON, BT_ON], false);
+    assert_eq!(off.changes(), ["block bluetooth"]);
+    assert!(off.showed("Bluetooth off"), "{}", off.stderr);
+}
+
+#[test]
+fn airplane_mode_blocks_and_unblocks_every_radio() {
+    let on = osd_with_fake_rfkill(&["airplane", "toggle"], &[WIFI_ON, BT_OFF], false);
+    assert_eq!(on.changes(), ["block all"]);
+    assert!(on.showed("Airplane mode on"), "{}", on.stderr);
+
+    let off = osd_with_fake_rfkill(&["airplane", "toggle"], &[WIFI_OFF, BT_OFF], false);
+    assert_eq!(off.changes(), ["unblock all"]);
+    assert!(off.showed("Airplane mode off"), "{}", off.stderr);
+
+    let on = osd_with_fake_rfkill(&["airplane", "on"], &[WIFI_OFF, BT_ON], false);
+    assert_eq!(on.changes(), ["block all"]);
+    let off = osd_with_fake_rfkill(&["airplane", "off"], &[WIFI_OFF, BT_ON], false);
+    assert_eq!(off.changes(), ["unblock all"]);
+}
+
+#[test]
+fn radio_show_changes_nothing() {
+    for radio in ["wifi", "bluetooth", "airplane"] {
+        let run = osd_with_fake_rfkill(&[radio, "show"], &[WIFI_ON, BT_OFF], false);
+        assert_eq!(run.changes(), Vec::<&str>::new(), "{radio}");
+    }
+    let run = osd_with_fake_rfkill(&["bluetooth", "show"], &[WIFI_ON, BT_OFF], false);
+    assert!(run.showed("Bluetooth off"), "{}", run.stderr);
+}
+
+#[test]
+fn a_radio_shows_the_state_read_back_not_the_one_asked_for() {
+    let run = osd_with_fake_rfkill(&["wifi", "on"], &[WIFI_OFF], true);
+    assert_eq!(run.changes(), ["unblock wlan"]);
+    assert!(run.showed("Wi-Fi off"), "{}", run.stderr);
+    assert!(!run.showed("Wi-Fi on"), "{}", run.stderr);
+}
+
+#[test]
+fn a_hardware_switch_is_shown_and_turning_on_against_it_fails() {
+    for change in ["on", "toggle"] {
+        let run = osd_with_fake_rfkill(&["wifi", change], &[WIFI_SWITCHED_OFF, BT_ON], false);
+        assert!(run.showed("Wi-Fi off (hardware switch)"), "{}", run.stderr);
+        assert!(
+            run.stderr
+                .contains("error: Wi-Fi is held off by a hardware switch"),
+            "{change}: {}",
+            run.stderr
+        );
+    }
+    // Off or shown, it is what was asked for: no error of its own.
+    for change in ["off", "show"] {
+        let run = osd_with_fake_rfkill(&["wifi", change], &[WIFI_SWITCHED_OFF, BT_ON], false);
+        assert!(run.showed("Wi-Fi off (hardware switch)"), "{}", run.stderr);
+        assert!(!run.stderr.contains("held off"), "{change}: {}", run.stderr);
+    }
+}
+
+#[test]
+fn a_radio_with_no_device_fails_plainly_with_no_osd() {
+    let run = osd_with_fake_rfkill(&["bluetooth", "toggle"], &[WIFI_ON], false);
+    assert_eq!(run.changes(), Vec::<&str>::new());
+    assert!(
+        run.stderr.contains("error: no Bluetooth device found"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !run.showed("Bluetooth on") && !run.showed("Bluetooth off"),
+        "{}",
+        run.stderr
+    );
+
+    let run = osd_with_fake_rfkill(&["airplane", "on"], &[], false);
+    assert_eq!(run.changes(), Vec::<&str>::new());
+    assert!(
+        run.stderr.contains("error: no radio found"),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_missing_rfkill_names_its_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
+        .args(["osd", "wifi", "show"])
+        .env("PATH", dir.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("rfkill is not installed; install util-linux"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn osd_help_lists_every_target() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
@@ -641,6 +1025,10 @@ fn osd_help_lists_every_target() {
     );
     assert!(help.contains("lucent osd brightness <up|down>"), "{help}");
     assert!(help.contains("lucent osd brightness toggle"), "{help}");
+    assert!(
+        help.contains("lucent osd <wifi|bluetooth|airplane> <on|off|toggle|show>"),
+        "{help}"
+    );
     assert!(
         help.contains("lucent osd show --label LABEL (--state on|off | --value N) [--icon NAME]"),
         "{help}"

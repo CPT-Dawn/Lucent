@@ -8,6 +8,9 @@
 //! (ADR-0004). D-Bus starts Lucent for it if it is not running. Any other
 //! daemon that honours the tag shows it as a replacing Notification.
 //!
+//! The radios (Wi-Fi, Bluetooth, airplane mode) are switched through
+//! `rfkill` and shown as the state OSD.
+//!
 //! `lucent osd show` changes nothing: it shows a state (with Lucent's
 //! `x-lucent-osd-state` hint) or a level a script hands over.
 
@@ -29,11 +32,13 @@ usage: lucent osd <volume|mic> <up|down> [STEP]
        lucent osd brightness toggle
        lucent osd keyboard-backlight <up|down> [STEP]
        lucent osd keyboard-backlight show
+       lucent osd <wifi|bluetooth|airplane> <on|off|toggle|show>
        lucent osd show --label LABEL (--state on|off | --value N) [--icon NAME]
 
 STEP is a percentage, 5 by default; the keyboard backlight moves at least
 one of its levels a press. Volume needs wpctl (WirePlumber), brightness
-and the keyboard backlight need brightnessctl.
+and the keyboard backlight need brightnessctl, and the radios rfkill
+(util-linux). Airplane mode is on when every radio is blocked.
 
 `show` changes nothing: it shows LABEL on or off, or at N percent, as a
 compositor binding or script hands it over (\"Caps Lock on\").";
@@ -49,6 +54,19 @@ pub enum Target {
     Brightness,
     /// The keyboard backlight, which may have only a few raw levels.
     KeyboardBacklight,
+    /// A radio, switched on or off through rfkill rather than levelled.
+    Radio(Radio),
+}
+
+/// A radio `lucent osd` switches through `rfkill`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Radio {
+    /// Every `wlan` device.
+    Wifi,
+    /// Every `bluetooth` device.
+    Bluetooth,
+    /// Every radio at once: on when all of them are soft-blocked.
+    Airplane,
 }
 
 /// What to do to the level.
@@ -60,8 +78,13 @@ pub enum Change {
     Mute,
     /// Leave it, just show it.
     Show,
-    /// Turn the display off, or back on at its saved level; brightness only.
+    /// Turn the display off, or back on at its saved level; or switch a
+    /// radio the other way.
     Toggle,
+    /// Switch a radio on; radios only.
+    On,
+    /// Switch a radio off; radios only.
+    Off,
 }
 
 /// A level, read back after the change.
@@ -177,6 +200,9 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
         Some("mic" | "microphone") => Target::Mic,
         Some("brightness") => Target::Brightness,
         Some("keyboard-backlight") => Target::KeyboardBacklight,
+        Some("wifi") => Target::Radio(Radio::Wifi),
+        Some("bluetooth") => Target::Radio(Radio::Bluetooth),
+        Some("airplane") => Target::Radio(Radio::Airplane),
         Some(other) => return Err(format!("unknown OSD `{other}`")),
         None => return Err("which OSD?".into()),
     };
@@ -189,18 +215,24 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
             .filter(|s| (1..=100).contains(s))
             .ok_or_else(|| format!("step `{s}` is not a percentage from 1 to 100")),
     };
+    let radio = matches!(target, Target::Radio(_));
     let change = match args.get(1).map(String::as_str) {
+        Some("on") if radio => Change::On,
+        Some("off") if radio => Change::Off,
+        Some("toggle") if radio => Change::Toggle,
+        Some("show") => Change::Show,
+        Some(other) if radio => return Err(format!("unknown change `{other}`")),
+        None if radio => return Err("on, off, toggle or show?".into()),
         Some("up" | "raise") => Change::Up(step()?),
         Some("down" | "lower") => Change::Down(step()?),
         Some("mute") if matches!(target, Target::Volume | Target::Mic) => Change::Mute,
-        Some("show") => Change::Show,
         Some("toggle") if target == Target::Brightness => Change::Toggle,
         Some(other) => return Err(format!("unknown change `{other}`")),
         None => return Err("up, down, mute or show?".into()),
     };
     let extra = match change {
         Change::Up(_) | Change::Down(_) => 3,
-        Change::Mute | Change::Show | Change::Toggle => 2,
+        Change::Mute | Change::Show | Change::Toggle | Change::On | Change::Off => 2,
     };
     if args.len() > extra {
         return Err(format!("unexpected `{}`", args[extra]));
@@ -224,6 +256,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let config = crate::config::path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map_or_else(Config::default, |text| Config::parse(&text).0);
+    if let Target::Radio(radio) = target {
+        return switch_radio(radio, change, &config);
+    }
     let level = apply(target, change, &config)?;
     show(target, level, &config)
 }
@@ -252,7 +287,7 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
                 }
                 Change::Down(step) => wpctl(&["set-volume", node, &format!("{step}%-")])?,
                 Change::Mute => wpctl(&["set-mute", node, "toggle"])?,
-                Change::Show | Change::Toggle => {}
+                Change::Show | Change::Toggle | Change::On | Change::Off => {}
             };
             volume(node)
         }
@@ -286,7 +321,9 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
                     command.args(["--min-value=1", "set", &format!("{step}%-")])
                 }
                 (Change::Up(step), _) => command.args(["set", &format!("{step}%+")]),
-                (Change::Show | Change::Mute | Change::Toggle, _) => &mut command,
+                (Change::Show | Change::Mute | Change::Toggle | Change::On | Change::Off, _) => {
+                    &mut command
+                }
             };
             let (out, err) = output(&mut command, "brightnessctl")?;
             parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
@@ -309,7 +346,7 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
             };
             let (out, err) = brightnessctl(&[])?;
             let level = parse_brightnessctl(&out);
-            if matches!(change, Change::Show | Change::Mute | Change::Toggle) {
+            if !matches!(change, Change::Up(_) | Change::Down(_)) {
                 return level.ok_or_else(|| unreadable("brightnessctl", &out, &err));
             }
             let max = raw_max(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))?;
@@ -318,11 +355,12 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
             let set = match change {
                 Change::Up(step) => format!("{}+", keyboard_backlight_step(max, step)),
                 Change::Down(step) => format!("{}-", keyboard_backlight_step(max, step)),
-                Change::Show | Change::Mute | Change::Toggle => unreachable!("returned above"),
+                _ => unreachable!("returned above"),
             };
             let (out, err) = brightnessctl(&["set", &set])?;
             parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
         }
+        Target::Radio(_) => Err("a radio is switched, not levelled".into()),
     }
 }
 
@@ -400,11 +438,11 @@ fn wpctl(args: &[&str]) -> Result<(), String> {
 fn output(command: &mut Command, name: &str) -> Result<(String, String), String> {
     let out = command.output().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => format!(
-            "{name} is not installed; {}",
-            if name == "wpctl" {
-                "install wireplumber"
-            } else {
-                "install brightnessctl"
+            "{name} is not installed; install {}",
+            match name {
+                "wpctl" => "wireplumber",
+                "rfkill" => "util-linux",
+                _ => "brightnessctl",
             }
         ),
         _ => format!("could not run {name}: {e}"),
@@ -501,6 +539,164 @@ pub fn icons(target: Target, level: Level) -> &'static [&'static str] {
             "video-display-brightness",
             "brightness-high-symbolic",
         ],
+        Target::Radio(radio) => radio_icons(radio, !level.muted),
+    }
+}
+
+/// One rfkill device: its type (`wlan`, `bluetooth`, ...) and whether
+/// software and a hardware switch block it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RfkillDevice {
+    pub kind: String,
+    pub soft_blocked: bool,
+    pub hard_blocked: bool,
+}
+
+/// Whether a radio is on, read from rfkill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioState {
+    On,
+    Off,
+    /// Off, and a hardware switch holds it off: software can't turn it on.
+    HardwareOff,
+}
+
+/// Reads `rfkill -rn -o TYPE,SOFT,HARD`, one `wlan blocked unblocked`
+/// line per device; `None` for a line in any other shape.
+pub fn parse_rfkill(out: &str) -> Option<Vec<RfkillDevice>> {
+    let blocked = |word: &str| match word {
+        "blocked" => Some(true),
+        "unblocked" => Some(false),
+        _ => None,
+    };
+    out.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let device = RfkillDevice {
+                kind: words.next()?.to_owned(),
+                soft_blocked: blocked(words.next()?)?,
+                hard_blocked: blocked(words.next()?)?,
+            };
+            words.next().is_none().then_some(device)
+        })
+        .collect()
+}
+
+/// Switches `radio` through rfkill as `change` asks, then shows the state
+/// read back. Fails with no OSD when the radio has no device, and after
+/// showing it when a hardware switch keeps it from coming on.
+fn switch_radio(radio: Radio, change: Change, config: &Config) -> Result<(), String> {
+    let (name, tag) = name_and_tag(Target::Radio(radio));
+    let read = || {
+        let (out, err) = output(
+            Command::new("rfkill").args(["-rn", "-o", "TYPE,SOFT,HARD"]),
+            "rfkill",
+        )?;
+        let devices = parse_rfkill(&out).ok_or_else(|| unreadable("rfkill", &out, &err))?;
+        radio_state(radio, &devices).ok_or_else(|| match radio {
+            Radio::Airplane => "no radio found".to_owned(),
+            _ => format!("no {name} device found"),
+        })
+    };
+    let before = read()?;
+    let wanted = match change {
+        Change::On => Some(true),
+        Change::Off => Some(false),
+        Change::Toggle => Some(before != RadioState::On),
+        _ => None,
+    };
+    if let Some(on) = wanted {
+        // Airplane mode is on when every radio is blocked.
+        let block = on == (radio == Radio::Airplane);
+        let verb = if block { "block" } else { "unblock" };
+        output(
+            Command::new("rfkill").args([verb, rfkill_type(radio)]),
+            "rfkill",
+        )?;
+    }
+    let state = read()?;
+    let on = state == RadioState::On;
+    let shown = send(
+        tag,
+        (
+            crate::dbus::OSD_STATE_HINT,
+            Box::new(if on { "on" } else { "off" }.to_owned()),
+        ),
+        icon(radio_icons(radio, on), config),
+        &radio_summary(radio, state),
+        !on,
+    );
+    if wanted == Some(true) && state == RadioState::HardwareOff {
+        let held = format!("{name} is held off by a hardware switch");
+        return Err(match shown {
+            Ok(()) => held,
+            Err(e) => format!("{held}; {e}"),
+        });
+    }
+    shown
+}
+
+/// The rfkill type `radio` switches, as `rfkill block` takes it.
+fn rfkill_type(radio: Radio) -> &'static str {
+    match radio {
+        Radio::Wifi => "wlan",
+        Radio::Bluetooth => "bluetooth",
+        Radio::Airplane => "all",
+    }
+}
+
+/// Whether `radio` is on among `devices`; `None` when it has no device.
+/// Wi-Fi or Bluetooth is on while any of its devices is unblocked, and
+/// held off by its switch when none is and a switch blocks one. Airplane
+/// mode is on when every radio is soft-blocked.
+pub fn radio_state(radio: Radio, devices: &[RfkillDevice]) -> Option<RadioState> {
+    let kind = rfkill_type(radio);
+    let mine: Vec<_> = devices
+        .iter()
+        .filter(|d| radio == Radio::Airplane || d.kind == kind)
+        .collect();
+    if mine.is_empty() {
+        return None;
+    }
+    Some(if radio == Radio::Airplane {
+        if mine.iter().all(|d| d.soft_blocked) {
+            RadioState::On
+        } else {
+            RadioState::Off
+        }
+    } else if mine.iter().any(|d| !d.soft_blocked && !d.hard_blocked) {
+        RadioState::On
+    } else if mine.iter().any(|d| d.hard_blocked) {
+        RadioState::HardwareOff
+    } else {
+        RadioState::Off
+    })
+}
+
+/// The icon names for `radio` switched on or off, best first.
+pub fn radio_icons(radio: Radio, on: bool) -> &'static [&'static str] {
+    match (radio, on) {
+        (Radio::Wifi, true) => &["network-wireless", "network-wireless-symbolic"],
+        (Radio::Wifi, false) => &[
+            "network-wireless-disabled",
+            "network-wireless-disabled-symbolic",
+        ],
+        (Radio::Bluetooth, true) => &["bluetooth-active", "bluetooth-active-symbolic"],
+        (Radio::Bluetooth, false) => &["bluetooth-disabled", "bluetooth-disabled-symbolic"],
+        (Radio::Airplane, true) => &["airplane-mode", "airplane-mode-symbolic"],
+        (Radio::Airplane, false) => &["airplane-mode-disabled", "airplane-mode-disabled-symbolic"],
+    }
+}
+
+/// The OSD's summary line for `radio` in `state`: "Wi-Fi on",
+/// "Wi-Fi off (hardware switch)".
+pub fn radio_summary(radio: Radio, state: RadioState) -> String {
+    let (name, _) = name_and_tag(Target::Radio(radio));
+    match state {
+        RadioState::On => format!("{name} on"),
+        RadioState::Off => format!("{name} off"),
+        RadioState::HardwareOff => format!("{name} off (hardware switch)"),
     }
 }
 
@@ -521,6 +717,10 @@ fn name_and_tag(target: Target) -> (&'static str, &'static str) {
         Target::Mic => ("Microphone", "lucent-osd-mic"),
         Target::Brightness => ("Brightness", "lucent-osd-brightness"),
         Target::KeyboardBacklight => ("Keyboard backlight", "lucent-osd-keyboard-backlight"),
+        // As `lucent osd show --label` would name them, so each replaces the other.
+        Target::Radio(Radio::Wifi) => ("Wi-Fi", "lucent-osd-wi-fi"),
+        Target::Radio(Radio::Bluetooth) => ("Bluetooth", "lucent-osd-bluetooth"),
+        Target::Radio(Radio::Airplane) => ("Airplane mode", "lucent-osd-airplane-mode"),
     }
 }
 
@@ -587,6 +787,7 @@ fn send(
     hints.insert(key.into(), Variant(reading));
     let urgency: u8 = if faded { 0 } else { 1 };
     hints.insert("urgency".into(), Variant(Box::new(urgency)));
+    crate::debug!("showing {summary:?} as the OSD {tag}");
 
     let conn = Connection::new_session().map_err(|e| format!("no session bus: {e}"))?;
     let proxy = conn.with_proxy(
