@@ -197,11 +197,15 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
             if matches!(change, Change::Show | Change::Mute) {
                 return level.ok_or_else(|| unreadable("brightnessctl", &out, &err));
             }
-            let (current, max) = raw_brightness(&out)
-                .zip(raw_max(&out))
-                .ok_or_else(|| unreadable("brightnessctl", &out, &err))?;
-            let raw = keyboard_backlight_raw(current, max, change).to_string();
-            let (out, err) = brightnessctl(&["set", &raw])?;
+            let max = raw_max(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))?;
+            // Relative, so presses that overlap each still move a level;
+            // brightnessctl stops it at 0 (off, normal for a keyboard) and max.
+            let set = match change {
+                Change::Up(step) => format!("{}+", keyboard_backlight_step(max, step)),
+                Change::Down(step) => format!("{}-", keyboard_backlight_step(max, step)),
+                Change::Show | Change::Mute => unreachable!("returned above"),
+            };
+            let (out, err) = brightnessctl(&["set", &set])?;
             parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
         }
     }
@@ -275,19 +279,12 @@ pub fn parse_brightnessctl(out: &str) -> Option<Level> {
     })
 }
 
-/// The raw keyboard backlight level to set from `current` of `max`.
-/// Keyboards often have only 2-4 raw levels, so a step that rounds to
-/// nothing still moves one level. Off (raw 0) is an ordinary level here.
-pub fn keyboard_backlight_raw(current: u32, max: u32, change: Change) -> u32 {
-    let levels = |step: u32| {
-        let share = (u64::from(step) * u64::from(max) + 50) / 100;
-        u32::try_from(share).unwrap_or(u32::MAX).max(1)
-    };
-    match change {
-        Change::Up(step) => current.saturating_add(levels(step)).min(max),
-        Change::Down(step) => current.saturating_sub(levels(step)),
-        Change::Show | Change::Mute => current,
-    }
+/// How many raw levels one press of `step` percent moves a keyboard
+/// backlight with `max` levels. Keyboards often have only 2-4, so a step
+/// that rounds to nothing still moves one.
+pub fn keyboard_backlight_step(max: u32, step: u32) -> u32 {
+    let share = (u64::from(step) * u64::from(max) + 50) / 100;
+    u32::try_from(share).unwrap_or(u32::MAX).max(1)
 }
 
 /// The raw `max` value from `brightnessctl -m`.
