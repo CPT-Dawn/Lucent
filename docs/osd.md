@@ -20,7 +20,7 @@ lucent osd airplane toggle       # also: on, off, show
 
 `STEP` is a percentage, 5 by default. Volume goes through `wpctl` (WirePlumber), brightness through `brightnessctl`. Volume stops at 100% and brightness at its dimmest lit level, so the screen never goes dark unless you ask it to (see [Turning the display off](#turning-the-display-off)). A muted level is shown faded.
 
-The keyboard backlight goes through `brightnessctl` too, on the `*::kbd_backlight` device. Many keyboards have only a few levels, so every press moves at least one of them, and `down` goes all the way to off ("Keyboard backlight off", faded) with nothing to configure. With no keyboard backlight, the command says "no keyboard backlight found".
+The keyboard backlight goes through `brightnessctl` too, on the `*::kbd_backlight` device. Many keyboards have only a few levels, so every press moves at least one of them, and `down` goes all the way to off (the OSD shows 0, faded) with nothing to configure. With no keyboard backlight, the command says "no keyboard backlight found".
 
 ### Wi-Fi, Bluetooth and airplane mode
 
@@ -196,7 +196,7 @@ On a laptop with no display-off key, let the brightness keys do it:
 allow_zero_brightness = true
 ```
 
-`brightness down` then stops at the dimmest lit level as usual, and one more press turns the backlight off (raw 0) while the laptop keeps running; the OSD says "Display off". `brightness up` from there brings the screen back at its dimmest lit level. Whether raw 0 really darkens the panel depends on the driver; most laptop backlights do.
+`brightness down` then stops at the dimmest lit level as usual, and one more press turns the backlight off (raw 0) while the laptop keeps running; the OSD shows 0, faded. `brightness up` from there brings the screen back at its dimmest lit level. Whether raw 0 really darkens the panel depends on the driver; most laptop backlights do.
 
 Or give the display its own key, with or without `allow_zero_brightness`. Hyprland 0.55 and later (`hyprland.lua`):
 
@@ -210,6 +210,6 @@ Hyprland 0.54 and earlier (`hyprland.conf`):
 bindl = , XF86Display, exec, lucent osd brightness toggle
 ```
 
-`brightness toggle` turns a lit display off and saves its level; pressed again, it brings the display back at that level (the dimmest lit level if nothing was saved). The level is kept per backlight in `$XDG_RUNTIME_DIR/lucent/`, so it is gone after a reboot. `brightness up` from off still comes back at the dimmest lit level.
+`brightness toggle` turns a lit display off and saves its level; pressed again, it brings the display back at that level (the dimmest lit level if nothing was saved). The level is kept per backlight in `$XDG_RUNTIME_DIR/lucent/`, so it is gone after a reboot. If it can't be saved there (no `XDG_RUNTIME_DIR`, say), the display stays on and the command fails, saying why. Presses that overlap take turns through a lock kept there too, so two quick ones turn the display off and back on; radio toggles (`wifi toggle` and the rest) take turns the same way. With no `XDG_RUNTIME_DIR` there is no lock, and two quick radio toggles can both switch the same way. `brightness up` from off still comes back at the dimmest lit level.
 
 [Back to the README](../README.md)
