@@ -220,10 +220,24 @@ fn osd_arguments_parse() {
         osd::parse(&args("brightness show")),
         Ok((Target::Brightness, Change::Show))
     );
+    assert_eq!(
+        osd::parse(&args("keyboard-backlight up")),
+        Ok((Target::KeyboardBacklight, Change::Up(5)))
+    );
+    assert_eq!(
+        osd::parse(&args("keyboard-backlight down 25%")),
+        Ok((Target::KeyboardBacklight, Change::Down(25)))
+    );
+    assert_eq!(
+        osd::parse(&args("keyboard-backlight show")),
+        Ok((Target::KeyboardBacklight, Change::Show))
+    );
     for bad in [
         "",
         "volume",
         "brightness mute",
+        "keyboard-backlight mute",
+        "keyboard-backlight up 5 6",
         "volume up 0",
         "volume up 5 6",
         "bass up",
@@ -257,6 +271,121 @@ fn wpctl_and_brightnessctl_output_is_read() {
         })
     );
     assert_eq!(osd::parse_brightnessctl("garbage"), None);
+}
+
+#[test]
+fn every_keyboard_backlight_press_moves_at_least_one_raw_level() {
+    // A keyboard backlight with raw levels 0, 1, 2 and 3.
+    let levels = |step| osd::keyboard_backlight_step(3, step);
+
+    // 5% of 3 rounds to nothing, so a press takes one raw level instead.
+    assert_eq!(levels(5), 1);
+    // A big step still moves by its share: 50% of 3 is 1.5 levels, so 2.
+    assert_eq!(levels(50), 2);
+    assert_eq!(levels(100), 3);
+    // A fine-grained backlight moves by the percentage as usual.
+    assert_eq!(osd::keyboard_backlight_step(255, 5), 13);
+}
+
+/// Runs `lucent osd <args>` against a fake `brightnessctl` running `body`
+/// after logging its arguments; returns the calls it got and Lucent's stderr.
+fn osd_with_fake_kbd_brightnessctl(args: &[&str], body: &str) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let fake = dir.path().join("brightnessctl");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
+        .arg("osd")
+        .args(args)
+        .env("PATH", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/lucent-test",
+        )
+        .output()
+        .unwrap();
+    (
+        std::fs::read_to_string(&log).unwrap_or_default(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn keyboard_backlight_up_raises_the_keyboard_by_one_raw_level() {
+    let (calls, _) = osd_with_fake_kbd_brightnessctl(
+        &["keyboard-backlight", "up"],
+        "echo 'tpacpi::kbd_backlight,leds,1,33%,3'",
+    );
+
+    // Relative, so a press that overlaps another one still counts: an
+    // absolute `set 2` worked out from a stale read would lose a step.
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.contains("--device=*::kbd_backlight") && l.ends_with("set 1+")),
+        "{calls}"
+    );
+    assert!(!calls.contains("--class=backlight"), "{calls}");
+}
+
+#[test]
+fn keyboard_backlight_down_turns_it_off_with_no_config() {
+    let (calls, _) = osd_with_fake_kbd_brightnessctl(
+        &["keyboard-backlight", "down"],
+        "echo 'tpacpi::kbd_backlight,leds,1,33%,3'",
+    );
+
+    // brightnessctl stops a relative change at raw 0, which is off.
+    assert!(calls.lines().any(|l| l.ends_with("set 1-")), "{calls}");
+    assert!(!calls.contains("--min-value"), "{calls}");
+}
+
+#[test]
+fn a_missing_keyboard_backlight_is_reported_plainly() {
+    let (_, stderr) = osd_with_fake_kbd_brightnessctl(
+        &["keyboard-backlight", "up"],
+        "echo \"Device '*::kbd_backlight' not found.\" >&2; exit 1",
+    );
+
+    assert!(stderr.contains("no keyboard backlight found"), "{stderr}");
+}
+
+#[test]
+fn the_keyboard_backlight_osd_names_its_level_and_off() {
+    let at = |percent, muted| Level { percent, muted };
+    let kbd = Target::KeyboardBacklight;
+
+    assert_eq!(osd::summary(kbd, at(50, false)), "Keyboard backlight 50%");
+    assert_eq!(osd::summary(kbd, at(0, true)), "Keyboard backlight off");
+    assert_eq!(
+        osd::icons(kbd, at(50, false))[..2],
+        ["keyboard-brightness", "keyboard-brightness-symbolic"]
+    );
+    // Themes without a keyboard icon fall back to the brightness ones.
+    assert!(osd::icons(kbd, at(50, false)).contains(&"display-brightness"));
+}
+
+#[test]
+fn osd_help_lists_every_target() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lucent"))
+        .args(["osd", "--help"])
+        .output()
+        .unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        help.contains("lucent osd keyboard-backlight <up|down>"),
+        "{help}"
+    );
+    assert!(help.contains("lucent osd brightness <up|down>"), "{help}");
 }
 
 #[test]

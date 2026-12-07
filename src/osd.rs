@@ -1,4 +1,5 @@
-//! `lucent osd`: changes a level (volume, microphone, brightness) and shows
+//! `lucent osd`: changes a level (volume, microphone, brightness, keyboard
+//! backlight) and shows
 //! it as the OSD, in place of a separate OSD daemon such as SwayOSD.
 //!
 //! The levels are changed through the tools that own them, `wpctl`
@@ -21,9 +22,12 @@ usage: lucent osd <volume|mic> <up|down> [STEP]
        lucent osd <volume|mic> <mute|show>
        lucent osd brightness <up|down> [STEP]
        lucent osd brightness show
+       lucent osd keyboard-backlight <up|down> [STEP]
+       lucent osd keyboard-backlight show
 
-STEP is a percentage, 5 by default. Volume needs wpctl (WirePlumber),
-brightness needs brightnessctl.";
+STEP is a percentage, 5 by default; the keyboard backlight moves at least
+one of its levels a press. Volume needs wpctl (WirePlumber), brightness
+and the keyboard backlight need brightnessctl.";
 
 /// The level an OSD command acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +36,10 @@ pub enum Target {
     Volume,
     /// The default audio input.
     Mic,
+    /// The display backlight.
     Brightness,
+    /// The keyboard backlight, which may have only a few raw levels.
+    KeyboardBacklight,
 }
 
 /// What to do to the level.
@@ -54,6 +61,8 @@ pub struct Level {
     pub muted: bool,
 }
 
+const NO_KEYBOARD_BACKLIGHT: &str = "no keyboard backlight found";
+
 /// The default step, in percent.
 const STEP: u32 = 5;
 
@@ -63,6 +72,7 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
         Some("volume") => Target::Volume,
         Some("mic" | "microphone") => Target::Mic,
         Some("brightness") => Target::Brightness,
+        Some("keyboard-backlight") => Target::KeyboardBacklight,
         Some(other) => return Err(format!("unknown OSD `{other}`")),
         None => return Err("which OSD?".into()),
     };
@@ -78,7 +88,7 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
     let change = match args.get(1).map(String::as_str) {
         Some("up" | "raise") => Change::Up(step()?),
         Some("down" | "lower") => Change::Down(step()?),
-        Some("mute") if target != Target::Brightness => Change::Mute,
+        Some("mute") if matches!(target, Target::Volume | Target::Mic) => Change::Mute,
         Some("show") => Change::Show,
         Some(other) => return Err(format!("unknown change `{other}`")),
         None => return Err("up, down, mute or show?".into()),
@@ -95,6 +105,11 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
 
 /// Runs `lucent osd ...`: changes the level, then shows it.
 pub fn run(args: &[String]) -> Result<(), String> {
+    if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
+        // A reader that stops early (`| head`) is not a failure.
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{USAGE}\n").as_bytes());
+        return Ok(());
+    }
     let (target, change) = parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
     let config = crate::config::path()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -159,6 +174,38 @@ fn apply(target: Target, change: Change, config: &Config) -> Result<Level, Strin
                 (Change::Show | Change::Mute, _) => &mut command,
             };
             let (out, err) = output(&mut command, "brightnessctl")?;
+            parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
+        }
+        Target::KeyboardBacklight => {
+            let brightnessctl = |args: &[&str]| {
+                let mut command = Command::new("brightnessctl");
+                command.args(["--device=*::kbd_backlight", "-m"]).args(args);
+                let (out, err) = output(&mut command, "brightnessctl").map_err(|e| {
+                    if e.starts_with("brightnessctl failed") && e.contains("not found") {
+                        NO_KEYBOARD_BACKLIGHT.to_owned()
+                    } else {
+                        e
+                    }
+                })?;
+                if out.trim().is_empty() && !err.trim().is_empty() {
+                    return Err(NO_KEYBOARD_BACKLIGHT.to_owned());
+                }
+                Ok((out, err))
+            };
+            let (out, err) = brightnessctl(&[])?;
+            let level = parse_brightnessctl(&out);
+            if matches!(change, Change::Show | Change::Mute) {
+                return level.ok_or_else(|| unreadable("brightnessctl", &out, &err));
+            }
+            let max = raw_max(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))?;
+            // Relative, so presses that overlap each still move a level;
+            // brightnessctl stops it at 0 (off, normal for a keyboard) and max.
+            let set = match change {
+                Change::Up(step) => format!("{}+", keyboard_backlight_step(max, step)),
+                Change::Down(step) => format!("{}-", keyboard_backlight_step(max, step)),
+                Change::Show | Change::Mute => unreachable!("returned above"),
+            };
+            let (out, err) = brightnessctl(&["set", &set])?;
             parse_brightnessctl(&out).ok_or_else(|| unreadable("brightnessctl", &out, &err))
         }
     }
@@ -232,6 +279,19 @@ pub fn parse_brightnessctl(out: &str) -> Option<Level> {
     })
 }
 
+/// How many raw levels one press of `step` percent moves a keyboard
+/// backlight with `max` levels. Keyboards often have only 2-4, so a step
+/// that rounds to nothing still moves one.
+pub fn keyboard_backlight_step(max: u32, step: u32) -> u32 {
+    let share = (u64::from(step) * u64::from(max) + 50) / 100;
+    u32::try_from(share).unwrap_or(u32::MAX).max(1)
+}
+
+/// The raw `max` value from `brightnessctl -m`.
+fn raw_max(out: &str) -> Option<u32> {
+    out.lines().next()?.split(',').nth(4)?.trim().parse().ok()
+}
+
 /// The raw `current` value from `brightnessctl -m`.
 fn raw_brightness(out: &str) -> Option<u32> {
     out.lines().next()?.split(',').nth(2)?.parse().ok()
@@ -260,6 +320,15 @@ pub fn icons(target: Target, level: Level) -> &'static [&'static str] {
             "audio-input-microphone",
             "audio-input-microphone-symbolic",
         ],
+        Target::KeyboardBacklight => &[
+            "keyboard-brightness",
+            "keyboard-brightness-symbolic",
+            "display-brightness",
+            "display-brightness-symbolic",
+            "brightness-high",
+            "video-display-brightness",
+            "brightness-high-symbolic",
+        ],
         Target::Brightness => &[
             "display-brightness",
             "display-brightness-symbolic",
@@ -280,20 +349,31 @@ fn icon(names: &[&'static str], config: &Config) -> &'static str {
         .unwrap_or(&names[0])
 }
 
-/// Sends the OSD Notification for `level`.
-fn show(target: Target, level: Level, config: &Config) -> Result<(), String> {
-    let (summary, tag) = match target {
+/// The OSD's name and synchronous tag for `target`.
+fn name_and_tag(target: Target) -> (&'static str, &'static str) {
+    match target {
         Target::Volume => ("Volume", "lucent-osd-volume"),
         Target::Mic => ("Microphone", "lucent-osd-mic"),
         Target::Brightness => ("Brightness", "lucent-osd-brightness"),
-    };
-    let summary = if level.muted && target == Target::Brightness {
-        "Display off".to_owned()
-    } else if level.muted {
-        format!("{summary} muted")
-    } else {
-        format!("{summary} {}%", level.percent)
-    };
+        Target::KeyboardBacklight => ("Keyboard backlight", "lucent-osd-keyboard-backlight"),
+    }
+}
+
+/// The OSD's summary line for `level` of `target`.
+pub fn summary(target: Target, level: Level) -> String {
+    let (name, _) = name_and_tag(target);
+    match target {
+        Target::Brightness if level.muted => "Display off".to_owned(),
+        Target::KeyboardBacklight if level.muted => format!("{name} off"),
+        _ if level.muted => format!("{name} muted"),
+        _ => format!("{name} {}%", level.percent),
+    }
+}
+
+/// Sends the OSD Notification for `level`.
+fn show(target: Target, level: Level, config: &Config) -> Result<(), String> {
+    let (_, tag) = name_and_tag(target);
+    let summary = summary(target, level);
     let mut hints = PropMap::new();
     hints.insert(
         "x-canonical-private-synchronous".into(),
