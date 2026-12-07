@@ -18,7 +18,7 @@ use dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply;
 use dbus::channel::{BusType, Channel};
 use dbus::message::MessageType;
 
-use crate::core::{Action, CloseReason, Effect, Event, Notification, Timeout, Urgency};
+use crate::core::{Action, CloseReason, Effect, Event, Notification, OsdState, Timeout, Urgency};
 use crate::image::{Image, Pixels, RawPixels};
 use crate::{debug, error};
 
@@ -325,6 +325,7 @@ fn parse_notify(msg: &Message) -> Result<Notification, Box<dyn Error>> {
         // Progress in percent, an int32 by the spec; any integer will do.
         value: hints.get("value").and_then(|v| integer(&*v.0)),
         tag: tag(&hints),
+        osd_state: osd_state(&hints),
     })
 }
 
@@ -409,6 +410,21 @@ fn tag(hints: &PropMap) -> Option<String> {
         .filter_map(|key| hints.get(*key)?.0.as_str())
         .find(|tag| !tag.is_empty())
         .map(crate::core::clip_tag)
+}
+
+/// The hint that asks, with a synchronous tag, for the state OSD.
+pub const OSD_STATE_HINT: &str = "x-lucent-osd-state";
+
+/// The [`OSD_STATE_HINT`], `on` or `off`; anything else is ignored.
+fn osd_state(hints: &PropMap) -> Option<OsdState> {
+    let state = hints.get(OSD_STATE_HINT)?.0.as_str()?;
+    if state.eq_ignore_ascii_case("on") {
+        Some(OsdState::On)
+    } else if state.eq_ignore_ascii_case("off") {
+        Some(OsdState::Off)
+    } else {
+        None
+    }
 }
 
 /// The `urgency` hint, a byte by the spec; some senders use other integer

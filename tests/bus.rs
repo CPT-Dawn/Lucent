@@ -933,6 +933,81 @@ fn a_synchronous_tag_replaces_the_live_notification_with_that_tag() {
     assert_ne!(tagged("x-dunst-stack-tag", "brightness", 50), first);
 }
 
+#[test]
+fn a_tag_with_the_lucent_state_hint_is_shown_as_the_osd() {
+    let bus = Bus::new();
+    // The OSD's timeout tells it apart from an ordinary Popup's.
+    bus.write_config("[general]\ntimeout = 60000\n[osd]\ntimeout = 200\n");
+    let _lucent = bus.spawn_lucent();
+    let client = bus.client();
+    listen_for_closed(&client);
+    let tagged = |tag: &str, state: Option<&str>| {
+        let mut hints = PropMap::new();
+        hints.insert(
+            "x-canonical-private-synchronous".into(),
+            Variant(Box::new(tag.to_owned()) as Box<dyn RefArg>),
+        );
+        if let Some(state) = state {
+            hints.insert(
+                "x-lucent-osd-state".into(),
+                Variant(Box::new(state.to_owned()) as Box<dyn RefArg>),
+            );
+        }
+        notify_hints(&client, hints, -1).unwrap()
+    };
+
+    let popup = tagged("sync", None);
+    let caps = tagged("caps", Some("on"));
+    let closed = closed_signals_until(&client, Instant::now(), Duration::from_millis(1500));
+
+    assert_eq!(closed.iter().map(|c| c.0).collect::<Vec<_>>(), [(caps, 1)]);
+    assert_ne!(popup, caps);
+}
+
+#[test]
+fn lucent_osd_show_sends_a_state_osd_that_the_next_one_replaces() {
+    let bus = Bus::new();
+    bus.write_config("[general]\ntimeout = 60000\n[osd]\ntimeout = 800\n");
+    let _lucent = bus.spawn_lucent();
+    let client = bus.client();
+    listen_for_closed(&client);
+    let start = Instant::now();
+
+    for state in ["on", "off"] {
+        let out = bus
+            .lucent_command()
+            .args(["osd", "show", "--label", "Caps Lock", "--state", state])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+    let closed = closed_signals_until(&client, start, Duration::from_millis(2500));
+
+    // One OSD, replaced in place, then expired on the OSD's timeout.
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].0.1, 1, "expired");
+}
+
+#[test]
+fn lucent_osd_show_sends_a_value_as_the_level_osd() {
+    let bus = Bus::new();
+    bus.write_config("[general]\ntimeout = 60000\n[osd]\ntimeout = 300\n");
+    let _lucent = bus.spawn_lucent();
+    let client = bus.client();
+    listen_for_closed(&client);
+    let start = Instant::now();
+
+    let out = bus
+        .lucent_command()
+        .args(["osd", "show", "--label", "Volume", "--value", "65"])
+        .output()
+        .unwrap();
+    let closed = closed_signals_until(&client, start, Duration::from_millis(1500));
+
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(closed.len(), 1, "expired as the OSD: {closed:?}");
+}
+
 fn introspect(client: &Connection, path: &str) -> String {
     let (xml,): (String,) = client
         .with_proxy(NAME, path, CALL_TIMEOUT)

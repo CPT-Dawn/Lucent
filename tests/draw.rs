@@ -28,6 +28,7 @@ fn popup(labels: &[&str]) -> Popup {
         progress: None,
         theme: Theme::default(),
         osd: false,
+        state: None,
     }
 }
 

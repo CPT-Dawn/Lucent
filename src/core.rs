@@ -37,6 +37,16 @@ pub struct Notification {
     /// `x-dunst-stack-tag`): a Notification with the same tag as a live one
     /// replaces it in place, as if it had named its id in `replaces_id`.
     pub tag: Option<String>,
+    /// The `x-lucent-osd-state` hint: with a tag, asks for the state OSD,
+    /// which shows on or off in place of a level.
+    pub osd_state: Option<OsdState>,
+}
+
+/// What a state OSD shows: a switch such as Caps Lock, on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdState {
+    On,
+    Off,
 }
 
 /// A labelled choice the sender offers; the key is reported back when it is
@@ -148,6 +158,9 @@ pub struct Popup {
     /// Whether this is the OSD: drawn as a compact level bar and placed by
     /// `[osd]`, apart from the Stack.
     pub osd: bool,
+    /// For the OSD, the state it shows in place of a level: its icon and
+    /// summary, with no bar.
+    pub state: Option<OsdState>,
 }
 
 /// Why a Notification closed, as numbered by the freedesktop spec.
@@ -350,9 +363,10 @@ impl Core {
         self.stack.iter().chain(&self.osd).any(|p| p.id == id)
     }
 
-    /// Whether `n` shows as the OSD: it has a tag and a level to show.
+    /// Whether `n` shows as the OSD: it has a tag and a level or a state
+    /// to show.
     fn is_osd(&self, n: &Notification) -> bool {
-        self.config.osd.enabled && n.tag.is_some() && n.value.is_some()
+        self.config.osd.enabled && n.tag.is_some() && (n.value.is_some() || n.osd_state.is_some())
     }
 
     /// The most recent id handed out, for the adapters to persist.
@@ -497,9 +511,19 @@ impl Core {
             more: 0,
             body_lines: self.config.general.body_lines,
             timeout: self.expiry(n, osd),
-            progress: percent(n.value),
-            theme: self.theme(n),
+            // A state OSD shows its state, never a bar, whatever else it sent.
+            progress: if osd && n.osd_state.is_some() {
+                None
+            } else {
+                percent(n.value)
+            },
+            theme: if osd && n.osd_state == Some(OsdState::Off) {
+                self.faded_theme(n)
+            } else {
+                self.theme(n)
+            },
             osd,
+            state: n.osd_state.filter(|_| osd),
         }
     }
 
@@ -766,6 +790,18 @@ impl Core {
     /// The Theme for `n`, Rules and Urgency style included.
     fn theme(&self, n: &Notification) -> Theme {
         self.config.theme_for(n)
+    }
+
+    /// The Theme for `n`, Rules matched as sent, then faded as low Urgency
+    /// fades: an off state OSD fades as a muted level does, whatever its
+    /// sender asked.
+    fn faded_theme(&self, n: &Notification) -> Theme {
+        let theme = self.theme(n);
+        if n.urgency == Urgency::Low {
+            theme
+        } else {
+            theme.for_urgency(Urgency::Low)
+        }
     }
 
     /// The Stack as the renderer should show it, "+N more" on the last slot,

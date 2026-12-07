@@ -69,16 +69,30 @@ impl IdStore {
     }
 }
 
-/// Writes `value` to `path` through a temporary file and a rename, creating
-/// the directory if need be.
-fn write_number(path: &std::path::Path, value: u32) {
-    let tmp = path.with_extension("tmp");
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&tmp, value.to_string()))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if let Err(e) = result {
+/// Writes `value` to `path` as `save_number` does, only logging a failure.
+pub(crate) fn write_number(path: &std::path::Path, value: u32) {
+    if let Err(e) = save_number(path, value) {
         error!("could not save {}: {e}", path.display());
     }
+}
+
+/// Writes `value` to `path` through a temporary file and a rename, creating
+/// the directory if need be. The temporary file is `.<name>.tmp`: hidden,
+/// so no other store's name (`brightness-<device>` for any device) is it.
+/// On failure, `path` is as it was and no temporary file is left.
+pub(crate) fn save_number(path: &std::path::Path, value: u32) -> std::io::Result<()> {
+    let Some(name) = path.file_name() else {
+        return Err(std::io::Error::other("no file name"));
+    };
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    path.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, value.to_string()))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }

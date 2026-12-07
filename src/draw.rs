@@ -7,7 +7,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use cairo::{Context, FontOptions, Format, HintMetrics, ImageSurface, LinearGradient, Operator};
 use pango::{EllipsizeMode, FontDescription, Layout, WrapMode};
 
-use crate::core::Popup;
+use crate::core::{OsdState, Popup};
 use crate::icon;
 use crate::image::Image;
 use crate::theme::Rgba;
@@ -55,6 +55,10 @@ const PHOTO_ROUNDING: f64 = 0.225;
 /// The OSD's level bar is thicker than a Popup's progress bar: it is the
 /// whole point of the OSD.
 const OSD_BAR_HEIGHT: f64 = 6.0;
+/// The diameter of the dot a state OSD shows when it has no icon.
+const OSD_DOT: f64 = 12.0;
+/// The line width of that dot's ring, when off.
+const OSD_RING: f64 = 2.0;
 /// Space between the OSD's icon, bar and number.
 const OSD_GAP: f64 = 14.0;
 /// The widest number the OSD shows, which sizes its number column so the
@@ -77,15 +81,41 @@ fn osd_label(cr: &Context, popup: &Popup) -> Layout {
     layout
 }
 
-/// The OSD's height: its icon, bar or number, whichever is tallest.
+/// A state OSD's words, its summary ("Caps Lock on"), on one line cut
+/// with an ellipsis at `width` if given.
+fn osd_words(cr: &Context, popup: &Popup, width: Option<f64>) -> Layout {
+    let theme = &popup.theme;
+    let layout = Layout::new(&text_context(cr));
+    layout.set_font_description(Some(&FontDescription::from_string(&format!(
+        "{} Semi-Bold {}",
+        theme.font, theme.summary_size
+    ))));
+    if let Some(width) = width {
+        layout.set_width((width * f64::from(pango::SCALE)) as i32);
+        layout.set_ellipsize(EllipsizeMode::End);
+    }
+    layout.set_single_paragraph_mode(true);
+    layout.set_text(&popup.summary);
+    layout
+}
+
+/// The OSD's height: its icon, bar, number or words, whichever is tallest.
 fn osd_height(cr: &Context, popup: &Popup, icon: Option<&ImageSurface>) -> f64 {
-    let label = f64::from(osd_label(cr, popup).pixel_extents().1.height());
-    let icon = icon.map_or(0.0, |icon| icon::extent(icon).1);
+    let label = if popup.state.is_some() {
+        osd_words(cr, popup, None)
+    } else {
+        osd_label(cr, popup)
+    };
+    let label = f64::from(label.pixel_extents().1.height());
+    // A state with no icon shows its dot in the icon's place.
+    let dot = if popup.state.is_some() { OSD_DOT } else { 0.0 };
+    let icon = icon.map_or(dot, |icon| icon::extent(icon).1);
     2.0 * f64::from(popup.theme.padding) + label.max(icon).max(OSD_BAR_HEIGHT)
 }
 
-/// Paints the OSD's row: its icon, then its level as a bar and a number,
-/// all centred on the same line.
+/// Paints the OSD's row, all centred on one line: its icon, then its level
+/// as a bar and a number, or for a state its words ("Caps Lock on"), with a
+/// dot in place of a missing icon.
 fn paint_osd(
     cr: &Context,
     popup: &Popup,
@@ -114,6 +144,32 @@ fn paint_osd(
         cr.paint()?;
         cr.restore()?;
         left += iw + OSD_GAP;
+    } else if let Some(state) = popup.state {
+        // No icon came, or none loaded: a dot in the level colour stands in,
+        // filled when on and a ring when off, so every state has a mark.
+        let r = OSD_DOT / 2.0;
+        cr.new_sub_path();
+        cr.arc(left + r, h / 2.0, r - OSD_RING / 2.0, 0.0, 2.0 * PI);
+        set_source(cr, theme.progress_fill);
+        match state {
+            OsdState::On => cr.fill()?,
+            OsdState::Off => {
+                cr.set_line_width(OSD_RING);
+                cr.stroke()?;
+            }
+        }
+        left += OSD_DOT + OSD_GAP;
+    }
+    if popup.state.is_some() {
+        let words = osd_words(cr, popup, Some((w - padding - left).max(0.0)));
+        let (_, extents) = words.pixel_extents();
+        cr.move_to(
+            left,
+            (h - f64::from(extents.height())) / 2.0 - f64::from(extents.y()),
+        );
+        set_source(cr, theme.summary);
+        pangocairo::functions::show_layout(cr, &words);
+        return Ok(());
     }
     let label = osd_label(cr, popup);
     let (_, extents) = label.pixel_extents();
