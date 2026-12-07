@@ -48,6 +48,7 @@ fn notify_shows_a_popup_that_expires_after_the_default_timeout() {
                 progress: None,
                 theme: Theme::default(),
                 osd: false,
+                state: None,
             }]),
             Effect::StartTimer {
                 id,

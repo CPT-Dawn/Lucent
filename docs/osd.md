@@ -84,11 +84,66 @@ Replace `swayosd-client --output-volume raise` and friends with the lines above,
 
 ## Your own scripts
 
+`lucent osd show` shows what a script or a compositor binding hands over, and changes nothing:
+
+```sh
+lucent osd show --label "Caps Lock" --state on --icon input-keyboard-symbolic
+lucent osd show --label "Volume" --value 65 --icon audio-volume-medium
+```
+
+- `--state on|off` shows the state OSD: the icon and "Caps Lock on", with no bar. `off` is faded, like a muted level.
+- `--value N` (0 to 100) shows the level OSD, bar and number.
+- `--label` is required, and exactly one of `--state` and `--value`. `--icon` takes an icon name or path. A state with no icon, or one your icon theme lacks, shows a dot in its place: filled when on, a ring when off. A level with none shows no icon.
+
+Each label is its own OSD, under the Tag `lucent-osd-<label>` with the label lowercased and spaces made dashes (so "Caps Lock" and "caps-lock" are one OSD). The next `show` with that Tag replaces it in place, and `--label Volume` replaces `lucent osd volume` too. A label whose Tag would pass 256 bytes is refused.
+
 Any Notification with a synchronous Tag and a `value` hint is shown as the OSD, so a script written for dunst or mako needs no change:
 
 ```sh
 notify-send -h string:x-canonical-private-synchronous:volume \
   -h int:value:65 -i audio-volume-medium "Volume 65%"
+```
+
+For the state OSD, add Lucent's `x-lucent-osd-state` hint, `on` or `off`, in place of `value`. The summary is shown as written, and `off` is faded:
+
+```sh
+notify-send -h string:x-canonical-private-synchronous:caps-lock \
+  -h string:x-lucent-osd-state:on -i input-keyboard-symbolic "Caps Lock on"
+```
+
+A synchronous Tag with neither hint is an ordinary Popup that replaces the one with the same Tag.
+
+### Caps Lock and Num Lock
+
+On Wayland the compositor owns the lock keys, so Lucent can't change them; it can show them. The keyboard LEDs say where they are. Save this as `~/.local/bin/lucent-lock` and make it executable:
+
+```sh
+#!/bin/sh
+# usage: lucent-lock capslock "Caps Lock"  |  lucent-lock numlock "Num Lock"
+state=
+for led in /sys/class/leds/input*::"$1"/brightness; do
+  read -r lit 2>/dev/null < "$led" || continue
+  if [ "$lit" -gt 0 ] 2>/dev/null; then state=on; else state=${state:-off}; fi
+done
+# No LED to read: say so rather than guess.
+[ -n "$state" ] || { echo "lucent-lock: no $1 LED found" >&2; exit 1; }
+exec lucent osd show --label "$2" --state "$state" --icon input-keyboard-symbolic
+```
+
+Then run it when the key is released, without taking the key from the compositor.
+
+Hyprland (`hyprland.conf`):
+
+```ini
+bindrn = , Caps_Lock, exec, lucent-lock capslock "Caps Lock"
+bindrn = , Num_Lock,  exec, lucent-lock numlock "Num Lock"
+```
+
+Sway:
+
+```
+bindsym --release Caps_Lock exec lucent-lock capslock "Caps Lock"
+bindsym --release Num_Lock  exec lucent-lock numlock "Num Lock"
 ```
 
 ## Configure it

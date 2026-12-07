@@ -7,14 +7,18 @@
 //! tagged Notification with a `value` hint, which Lucent shows as the OSD
 //! (ADR-0004). D-Bus starts Lucent for it if it is not running. Any other
 //! daemon that honours the tag shows it as a replacing Notification.
+//!
+//! `lucent osd show` changes nothing: it shows a state (with Lucent's
+//! `x-lucent-osd-state` hint) or a level a script hands over.
 
 use std::process::Command;
 use std::time::Duration;
 
-use dbus::arg::{PropMap, Variant};
+use dbus::arg::{PropMap, RefArg, Variant};
 use dbus::blocking::Connection;
 
 use crate::config::Config;
+use crate::core::{MAX_TAG, OsdState};
 use crate::icon::Icons;
 
 pub const USAGE: &str = "\
@@ -24,10 +28,14 @@ usage: lucent osd <volume|mic> <up|down> [STEP]
        lucent osd brightness show
        lucent osd keyboard-backlight <up|down> [STEP]
        lucent osd keyboard-backlight show
+       lucent osd show --label LABEL (--state on|off | --value N) [--icon NAME]
 
 STEP is a percentage, 5 by default; the keyboard backlight moves at least
 one of its levels a press. Volume needs wpctl (WirePlumber), brightness
-and the keyboard backlight need brightnessctl.";
+and the keyboard backlight need brightnessctl.
+
+`show` changes nothing: it shows LABEL on or off, or at N percent, as a
+compositor binding or script hands it over (\"Caps Lock on\").";
 
 /// The level an OSD command acts on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +67,99 @@ pub struct Level {
     /// In percent; volume can go above 100 when boosted elsewhere.
     pub percent: u32,
     pub muted: bool,
+}
+
+/// What `lucent osd show` shows: a state or a level a script hands over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Show {
+    /// The name shown, such as "Caps Lock"; it also names the OSD's tag.
+    pub label: String,
+    pub reading: Reading,
+    /// An icon name or path; `None` picks one for the reading.
+    pub icon: Option<String>,
+}
+
+impl Show {
+    /// The OSD's summary line: "Caps Lock on", "Volume 65%".
+    pub fn summary(&self) -> String {
+        let label = &self.label;
+        match self.reading {
+            Reading::State(OsdState::On) => format!("{label} on"),
+            Reading::State(OsdState::Off) => format!("{label} off"),
+            Reading::Value(value) => format!("{label} {value}%"),
+        }
+    }
+
+    /// The synchronous tag, one per label: `lucent-osd-caps-lock`.
+    pub fn tag(&self) -> String {
+        format!("lucent-osd-{}", self.label.to_lowercase().replace(' ', "-"))
+    }
+}
+
+/// What a shown OSD reads: on or off, or a level in percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    State(OsdState),
+    Value(u32),
+}
+
+/// Parses the arguments after `osd show`: `--label`, exactly one of
+/// `--state` and `--value`, and maybe `--icon`, in any order.
+pub fn parse_show(args: &[String]) -> Result<Show, String> {
+    let (mut label, mut reading, mut icon) = (None, None, None);
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("`{flag}` needs a value"));
+        let (slot, parsed) = match flag.as_str() {
+            "--label" => {
+                let text = value()?;
+                if text.trim().is_empty() {
+                    return Err("the label is empty".into());
+                }
+                (&mut label, text.clone())
+            }
+            "--icon" => (&mut icon, value()?.clone()),
+            "--state" | "--value" => {
+                let text = value()?;
+                let read = match flag.as_str() {
+                    "--state" => match text.as_str() {
+                        "on" => Reading::State(OsdState::On),
+                        "off" => Reading::State(OsdState::Off),
+                        _ => return Err(format!("state `{text}` is not on or off")),
+                    },
+                    _ => Reading::Value(
+                        text.trim_end_matches('%')
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|v| *v <= 100)
+                            .ok_or_else(|| {
+                                format!("value `{text}` is not a percentage from 0 to 100")
+                            })?,
+                    ),
+                };
+                if reading.replace(read).is_some() {
+                    return Err("give one of --state and --value, once".into());
+                }
+                continue;
+            }
+            other => return Err(format!("unexpected `{other}`")),
+        };
+        if slot.replace(parsed).is_some() {
+            return Err(format!("`{flag}` is given twice"));
+        }
+    }
+    let show = Show {
+        label: label.ok_or("--label is required")?,
+        reading: reading.ok_or("--state or --value is required")?,
+        icon,
+    };
+    // Lucent clips a longer tag, and two labels could then share one.
+    if show.tag().len() > MAX_TAG {
+        return Err(format!(
+            "the label is too long: its tag, lucent-osd-<label>, must fit in {MAX_TAG} bytes"
+        ));
+    }
+    Ok(show)
 }
 
 const NO_KEYBOARD_BACKLIGHT: &str = "no keyboard backlight found";
@@ -103,14 +204,19 @@ pub fn parse(args: &[String]) -> Result<(Target, Change), String> {
     Ok((target, change))
 }
 
-/// Runs `lucent osd ...`: changes the level, then shows it.
+/// Runs `lucent osd ...`: changes the level, then shows it; or, for
+/// `lucent osd show`, shows what the script hands over.
 pub fn run(args: &[String]) -> Result<(), String> {
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         // A reader that stops early (`| head`) is not a failure.
         let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{USAGE}\n").as_bytes());
         return Ok(());
     }
-    let (target, change) = parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    let usage = |e| format!("{e}\n{USAGE}");
+    if args.first().map(String::as_str) == Some("show") {
+        return show_reading(&parse_show(&args[1..]).map_err(usage)?);
+    }
+    let (target, change) = parse(args).map_err(usage)?;
     let config = crate::config::path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map_or_else(Config::default, |text| Config::parse(&text).0);
@@ -373,18 +479,54 @@ pub fn summary(target: Target, level: Level) -> String {
 /// Sends the OSD Notification for `level`.
 fn show(target: Target, level: Level, config: &Config) -> Result<(), String> {
     let (_, tag) = name_and_tag(target);
-    let summary = summary(target, level);
+    let value = i32::try_from(level.percent).unwrap_or(i32::MAX);
+    send(
+        tag,
+        ("value", Box::new(value)),
+        icon(icons(target, level), config),
+        &summary(target, level),
+        // Muted levels fade, as low-urgency Popups do.
+        level.muted,
+    )
+}
+
+/// Sends the OSD Notification for `lucent osd show`.
+fn show_reading(show: &Show) -> Result<(), String> {
+    let reading: (&str, Box<dyn RefArg>) = match show.reading {
+        Reading::State(state) => (
+            crate::dbus::OSD_STATE_HINT,
+            Box::new(
+                match state {
+                    OsdState::On => "on",
+                    OsdState::Off => "off",
+                }
+                .to_owned(),
+            ),
+        ),
+        Reading::Value(value) => ("value", Box::new(i32::try_from(value).unwrap_or(i32::MAX))),
+    };
+    // With none, Lucent marks a state with a dot; a level has its bar.
+    let icon = show.icon.as_deref().unwrap_or("");
+    let off = show.reading == Reading::State(OsdState::Off);
+    send(&show.tag(), reading, icon, &show.summary(), off)
+}
+
+/// Sends an OSD Notification under `tag` with its `reading` hint, faded
+/// as a low-urgency Popup if `faded`.
+fn send(
+    tag: &str,
+    (key, reading): (&str, Box<dyn RefArg>),
+    icon: &str,
+    summary: &str,
+    faded: bool,
+) -> Result<(), String> {
     let mut hints = PropMap::new();
     hints.insert(
         "x-canonical-private-synchronous".into(),
         Variant(Box::new(tag.to_owned())),
     );
-    hints.insert(
-        "value".into(),
-        Variant(Box::new(i32::try_from(level.percent).unwrap_or(i32::MAX))),
-    );
-    // Muted levels fade, as low-urgency Popups do.
-    let urgency: u8 = if level.muted { 0 } else { 1 };
+    hints.insert(key.into(), Variant(reading));
+    let urgency: u8 = if faded { 0 } else { 1 };
     hints.insert("urgency".into(), Variant(Box::new(urgency)));
 
     let conn = Connection::new_session().map_err(|e| format!("no session bus: {e}"))?;
@@ -401,7 +543,7 @@ fn show(target: Target, level: Level, config: &Config) -> Result<(), String> {
             (
                 "Lucent",
                 0u32,
-                icon(icons(target, level), config),
+                icon,
                 summary,
                 "",
                 Vec::<String>::new(),
