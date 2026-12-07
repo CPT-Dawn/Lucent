@@ -640,7 +640,9 @@ fn switch_radio(radio: Radio, change: Change, config: &Config) -> Result<(), Str
     };
     // Overlapping toggles read and switch in turn, as the display's do
     // (`toggle_brightness`), so two quick presses never both switch the
-    // same way. One lock for every radio: airplane mode switches them all.
+    // same way; with no runtime directory there is no lock to take, as
+    // docs/osd.md says. One lock for every radio: airplane mode switches
+    // them all.
     let _lock = match (change, runtime_store()) {
         (Change::Toggle, Some(store)) => Some(lock_toggles(&store, "radio")?),
         _ => None,

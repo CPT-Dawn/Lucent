@@ -210,6 +210,6 @@ Hyprland 0.54 and earlier (`hyprland.conf`):
 bindl = , XF86Display, exec, lucent osd brightness toggle
 ```
 
-`brightness toggle` turns a lit display off and saves its level; pressed again, it brings the display back at that level (the dimmest lit level if nothing was saved). The level is kept per backlight in `$XDG_RUNTIME_DIR/lucent/`, so it is gone after a reboot. If it can't be saved there (no `XDG_RUNTIME_DIR`, say), the display stays on and the command fails, saying why. Presses that overlap take turns, so two quick ones turn the display off and back on, as do two quick `wifi toggle`s for the radio. `brightness up` from off still comes back at the dimmest lit level.
+`brightness toggle` turns a lit display off and saves its level; pressed again, it brings the display back at that level (the dimmest lit level if nothing was saved). The level is kept per backlight in `$XDG_RUNTIME_DIR/lucent/`, so it is gone after a reboot. If it can't be saved there (no `XDG_RUNTIME_DIR`, say), the display stays on and the command fails, saying why. Presses that overlap take turns through a lock kept there too, so two quick ones turn the display off and back on; radio toggles (`wifi toggle` and the rest) take turns the same way. With no `XDG_RUNTIME_DIR` there is no lock, and two quick radio toggles can both switch the same way. `brightness up` from off still comes back at the dimmest lit level.
 
 [Back to the README](../README.md)
