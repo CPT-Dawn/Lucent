@@ -171,4 +171,18 @@ allow_zero_brightness = true
 
 `brightness down` then stops at the dimmest lit level as usual, and one more press turns the backlight off (raw 0) while the laptop keeps running; the OSD says "Display off". `brightness up` from there brings the screen back at its dimmest lit level. Whether raw 0 really darkens the panel depends on the driver; most laptop backlights do.
 
+Or give the display its own key, with or without `allow_zero_brightness`. Hyprland 0.55 and later (`hyprland.lua`):
+
+```lua
+hl.bind("XF86Display", hl.dsp.exec_cmd("lucent osd brightness toggle"), { locked = true })
+```
+
+Hyprland 0.54 and earlier (`hyprland.conf`):
+
+```ini
+bindl = , XF86Display, exec, lucent osd brightness toggle
+```
+
+`brightness toggle` turns a lit display off and saves its level; pressed again, it brings the display back at that level (the dimmest lit level if nothing was saved). The level is kept per backlight in `$XDG_RUNTIME_DIR/lucent/`, so it is gone after a reboot. `brightness up` from off still comes back at the dimmest lit level.
+
 [Back to the README](../README.md)
