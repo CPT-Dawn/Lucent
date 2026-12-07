@@ -4,6 +4,10 @@ What changed in each release of Lucent. Each version links to its GitHub release
 
 ## Unreleased
 
+## [2.2.0] - 2026-12-07
+
+More laptop keys for the OSD: keyboard backlight, Wi-Fi, Bluetooth, airplane mode, a display-off toggle, and an on/off OSD your own scripts can drive (Caps Lock, Num Lock and the like). Nothing to change in your config.
+
 ### Added
 
 - `[osd] allow_zero_brightness` lets `lucent osd brightness down` turn the display backlight off, one step past the dimmest lit level. (#49)
@@ -81,6 +85,7 @@ Lucent 2, a ground-up rewrite. The `v2.0.0` tag points at an earlier build that 
 
 First release.
 
+[2.2.0]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.2.0
 [2.1.1]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.1.1
 [2.1.0]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.1.0
 [2.0.1]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.0.1
