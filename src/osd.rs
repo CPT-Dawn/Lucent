@@ -90,23 +90,9 @@ impl Show {
         }
     }
 
-    /// The synchronous tag, one per label: `lucent-osd-caps-lock`. One
-    /// longer than Lucent keeps ends in a hash of the whole, so labels
-    /// that differ only past the cut still get tags of their own.
+    /// The synchronous tag, one per label: `lucent-osd-caps-lock`.
     pub fn tag(&self) -> String {
-        let tag = format!("lucent-osd-{}", self.label.to_lowercase().replace(' ', "-"));
-        if tag.len() <= MAX_TAG {
-            return tag;
-        }
-        // FNV-1a: stable across builds, unlike std's hasher.
-        let hash = tag.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
-        let mut cut = MAX_TAG - 17;
-        while !tag.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        format!("{}-{hash:016x}", &tag[..cut])
+        format!("lucent-osd-{}", self.label.to_lowercase().replace(' ', "-"))
     }
 }
 
@@ -162,11 +148,18 @@ pub fn parse_show(args: &[String]) -> Result<Show, String> {
             return Err(format!("`{flag}` is given twice"));
         }
     }
-    Ok(Show {
+    let show = Show {
         label: label.ok_or("--label is required")?,
         reading: reading.ok_or("--state or --value is required")?,
         icon,
-    })
+    };
+    // Lucent clips a longer tag, and two labels could then share one.
+    if show.tag().len() > MAX_TAG {
+        return Err(format!(
+            "the label is too long: its tag, lucent-osd-<label>, must fit in {MAX_TAG} bytes"
+        ));
+    }
+    Ok(show)
 }
 
 const NO_KEYBOARD_BACKLIGHT: &str = "no keyboard backlight found";

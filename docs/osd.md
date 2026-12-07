@@ -95,7 +95,7 @@ lucent osd show --label "Volume" --value 65 --icon audio-volume-medium
 - `--value N` (0 to 100) shows the level OSD, bar and number.
 - `--label` is required, and exactly one of `--state` and `--value`. `--icon` takes an icon name or path. A state with no icon, or one your icon theme lacks, shows a dot in its place: filled when on, a ring when off. A level with none shows no icon.
 
-Each label is its own OSD: the next `show` with the same label replaces it in place, and `--label Volume` replaces `lucent osd volume` too.
+Each label is its own OSD, under the Tag `lucent-osd-<label>` with the label lowercased and spaces made dashes (so "Caps Lock" and "caps-lock" are one OSD). The next `show` with that Tag replaces it in place, and `--label Volume` replaces `lucent osd volume` too. A label whose Tag would pass 256 bytes is refused.
 
 Any Notification with a synchronous Tag and a `value` hint is shown as the OSD, so a script written for dunst or mako needs no change:
 

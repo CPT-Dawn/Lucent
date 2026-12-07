@@ -396,6 +396,14 @@ fn osd_show_arguments_parse() {
         osd::parse_show(&args(&["--label", "Volume", "--value", "65"])),
         Ok(show("Volume", Reading::Value(65), None))
     );
+    // Lucent keeps at most MAX_TAG bytes of a tag. A label whose tag would
+    // not fit whole is refused, so no two labels share a clipped tag.
+    let room = lucent::core::MAX_TAG - "lucent-osd-".len();
+    let long = |n: usize| osd::parse_show(&args(&["--label", &"x".repeat(n), "--state", "on"]));
+    let fits = long(room).unwrap().tag();
+    assert_eq!(lucent::core::clip_tag(&fits), fits);
+    assert!(long(room + 1).is_err());
+
     for bad in [
         &[][..],
         &["--state", "on"],
@@ -433,15 +441,6 @@ fn osd_show_names_its_reading_under_one_tag_per_label() {
     assert_eq!(caps_off.tag(), "lucent-osd-caps-lock");
     // The same tag as `lucent osd volume`, so each replaces the other.
     assert_eq!(volume.tag(), "lucent-osd-volume");
-
-    // Lucent keeps only so much of a tag; labels that differ past it still
-    // get tags of their own, each kept whole.
-    let long = |end: &str| show(&format!("{}{end}", "x".repeat(400)), Reading::Value(1)).tag();
-    let (a, b) = (long("a"), long("b"));
-    assert_ne!(a, b);
-    for tag in [a, b] {
-        assert_eq!(lucent::core::clip_tag(&tag), tag);
-    }
 }
 
 #[test]
