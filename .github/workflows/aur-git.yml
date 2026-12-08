@@ -1,0 +1,132 @@
+name: Publish lucent-git
+
+# Builds the lucent-git PKGBUILD (packaging/aur-git/PKGBUILD) in a clean Arch
+# container and, when `publish` is set, pushes it to the AUR as lucent-git.
+#
+# Run it once to create the package, and again whenever that PKGBUILD changes.
+# The package tracks main by itself: pkgver() reads `git describe` at build
+# time, so new commits never need a push here. With publish off it is a dry
+# run: build, lint, and keep the files as an artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Push the result to the AUR (off is a dry run)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  aur-git:
+    name: Build and publish lucent-git
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      # makepkg refuses root and --syncdeps needs sudo, so builder gets
+      # passwordless sudo for pacman alone.
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git openssh namcap sudo
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
+          chmod 440 /etc/sudoers.d/builder
+
+      - name: Checkout source repository
+        uses: actions/checkout@v7
+
+      # pkgver() runs during this build and rewrites pkgver in the PKGBUILD.
+      - name: Build, lint and write .SRCINFO
+        run: |
+          set -euo pipefail
+          build=/home/builder/build
+          install -d -o builder "$build"
+          install -o builder -m644 packaging/aur-git/PKGBUILD "$build/PKGBUILD"
+          cd "$build"
+          su builder -c 'makepkg --syncdeps --noconfirm --cleanbuild'
+          pkg="$(su builder -c 'makepkg --packagelist')"
+          tar -tf "$pkg"
+          lint="$(namcap PKGBUILD "$pkg" | tee /dev/stderr)"
+          su builder -c 'makepkg --printsrcinfo' > .SRCINFO
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp PKGBUILD .SRCINFO "$GITHUB_WORKSPACE/out/"
+          if grep -q ' E: ' <<< "$lint"; then
+            echo "namcap reported errors." >&2
+            exit 1
+          fi
+
+      - name: Upload PKGBUILD and .SRCINFO
+        uses: actions/upload-artifact@v7
+        with:
+          name: lucent-git
+          path: out/*
+
+      - name: Configure SSH for AUR
+        if: inputs.publish
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          # ssh reads the passwd home, not the $HOME Actions sets in containers.
+          ssh_dir="$(getent passwd "$(id -u)" | cut -d: -f6)/.ssh"
+          mkdir -p "$ssh_dir"
+
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "AUR_SSH_PRIVATE_KEY is empty." >&2
+            exit 1
+          fi
+
+          if grep -q "BEGIN .*PRIVATE KEY" <<< "$AUR_SSH_PRIVATE_KEY"; then
+            printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > "$ssh_dir/aur"
+          else
+            printf '%s' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r\n' | base64 -d > "$ssh_dir/aur"
+          fi
+          chmod 600 "$ssh_dir/aur"
+
+          if ! ssh-keygen -y -f "$ssh_dir/aur" >/dev/null 2>&1; then
+            echo "Invalid private key in AUR_SSH_PRIVATE_KEY." >&2
+            exit 1
+          fi
+
+          ssh-keyscan -t rsa,ed25519 aur.archlinux.org >> "$ssh_dir/known_hosts"
+          cat > "$ssh_dir/config" << 'EOF'
+          Host aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/aur
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+
+      # The first push clones an empty repository; git warns and carries on.
+      - name: Push to the AUR
+        if: inputs.publish
+        run: |
+          set -euo pipefail
+          git clone ssh://aur@aur.archlinux.org/lucent-git.git aur-repo
+          cp out/PKGBUILD out/.SRCINFO aur-repo/
+          cd aur-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "No PKGBUILD or .SRCINFO changes detected."
+            exit 0
+          fi
+
+          pkgver=$(awk -F= '/^pkgver=/{print $2}' PKGBUILD)
+          pkgrel=$(awk -F= '/^pkgrel=/{print $2}' PKGBUILD)
+          if git rev-parse --verify -q HEAD >/dev/null; then
+            git commit -m "lucent-git: update to ${pkgver}-${pkgrel}"
+          else
+            git commit -m "lucent-git: initial import of ${pkgver}-${pkgrel}"
+          fi
+          git push origin HEAD:master

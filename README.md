@@ -40,6 +40,8 @@ Arch Linux, from the AUR:
 paru -S lucent
 ```
 
+`lucent-git` builds the latest `main` instead of the last release, and `lucent-bin` installs the prebuilt tarball.
+
 <details>
 <summary>Other ways to install</summary>
 
