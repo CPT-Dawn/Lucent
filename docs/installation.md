@@ -10,6 +10,9 @@ paru -S lucent
 
 The AUR package builds from source with Cargo, which takes a minute or two. It also installs the reference config at `/usr/share/doc/lucent/config.toml`.
 
+- `lucent-bin` installs the prebuilt release tarball instead of building.
+- `lucent-git` builds the latest `main`, for testing changes before a release. It conflicts with `lucent` and `lucent-bin`.
+
 ## Release tarball
 
 Each [release](https://github.com/CPT-Dawn/Lucent/releases/latest) has `lucent-<version>-x86_64.tar.gz` and `lucent-<version>-aarch64.tar.gz`, built on Ubuntu 24.04, so they need glibc 2.39 or newer plus Cairo, Pango and D-Bus.
