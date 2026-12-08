@@ -52,7 +52,8 @@ jobs:
           install -o builder -m644 packaging/aur-git/PKGBUILD "$build/PKGBUILD"
           cd "$build"
           su builder -c 'makepkg --syncdeps --noconfirm --cleanbuild'
-          pkg="$(su builder -c 'makepkg --packagelist')"
+          # The list also holds the -debug split package; lint the real one.
+          pkg="$(su builder -c 'makepkg --packagelist' | grep -v -- '-debug-')"
           tar -tf "$pkg"
           lint="$(namcap PKGBUILD "$pkg" | tee /dev/stderr)"
           su builder -c 'makepkg --printsrcinfo' > .SRCINFO
