@@ -23,6 +23,8 @@ cargo test --locked
 cargo test --locked --features test-hooks
 ```
 
+The pre-push hook in `.githooks` runs the same five before every push. Enable it once per clone: `git config core.hooksPath .githooks`.
+
 The `test-hooks` feature adds a D-Bus interface the bus tests use to click Popups without a compositor. Plain `cargo test` proves release builds lack it. Never enable it in a build you install.
 
 ## Trying a build on your desktop
