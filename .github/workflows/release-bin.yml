@@ -42,6 +42,7 @@ jobs:
             runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
+    timeout-minutes: 30
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout tag
@@ -113,6 +114,7 @@ jobs:
   publish:
     name: Attach to release
     needs: build
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -136,6 +138,7 @@ jobs:
   aur-bin:
     name: Publish lucent-bin
     needs: publish
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
