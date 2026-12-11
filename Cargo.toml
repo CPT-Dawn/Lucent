@@ -27,7 +27,7 @@ dbus = "0.9"
 cairo-rs = { version = "0.22", features = ["png"] }
 pango = "0.22"
 pangocairo = "0.22"
-resvg = { version = "0.49", default-features = false }
+resvg = { version = "0.51", default-features = false }
 linicon = { version = "2.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
