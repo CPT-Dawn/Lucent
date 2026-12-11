@@ -190,7 +190,6 @@ impl Icons {
                 resolve_string: Box::new(|_, _, _| None),
                 ..Default::default()
             },
-            ..Default::default()
         };
         let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &resolvers)
             .map_err(|e| e.to_string())?;
