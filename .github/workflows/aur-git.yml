@@ -27,6 +27,7 @@ defaults:
 jobs:
   aur-git:
     name: Build and publish lucent-git
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
