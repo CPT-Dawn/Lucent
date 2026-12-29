@@ -4,6 +4,15 @@ What changed in each release of Lucent. Each version links to its GitHub release
 
 ## Unreleased
 
+## [2.2.1] - 2026-12-29
+
+A maintenance release with updated dependencies. Nothing to change in your config.
+
+### Changed
+
+- SVG icons are drawn with resvg 0.51, up from 0.49. (#63)
+- Release tarballs carry a build provenance attestation, which `gh attestation verify` checks.
+
 ## [2.2.0] - 2026-12-07
 
 More laptop keys for the OSD: keyboard backlight, Wi-Fi, Bluetooth, airplane mode, a display-off toggle, and an on/off OSD your own scripts can drive (Caps Lock, Num Lock and the like). Nothing to change in your config.
@@ -85,6 +94,7 @@ Lucent 2, a ground-up rewrite. The `v2.0.0` tag points at an earlier build that 
 
 First release.
 
+[2.2.1]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.2.1
 [2.2.0]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.2.0
 [2.1.1]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.1.1
 [2.1.0]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.1.0
