@@ -116,7 +116,7 @@ jobs:
         shell: bash
         working-directory: aur-repo
         env:
-          HOW: ${{ inputs.automatic && ' (automatic security release)' || '' }}
+          HOW: ${{ inputs.automatic && ' (automatic release)' || '' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -132,5 +132,11 @@ jobs:
           pkgver=${pkgver// /}
 
           pkgrel=$(awk -F= '/^pkgrel=/{print $2}' PKGBUILD)
+          # Starting an old run again must not take users back.
+          have=$(git show HEAD:PKGBUILD | awk -F= '/^pkgver=/{gsub(/ /, "", $2); print $2}')
+          if [[ "$(printf '%s\n%s\n' "$have" "$pkgver" | sort -V | tail -n1)" != "$pkgver" ]]; then
+            echo "The AUR already has $have, which is newer than $pkgver." >&2
+            exit 1
+          fi
           git commit -m "lucent: update to ${pkgver}-${pkgrel}${HOW}"
           git push origin master

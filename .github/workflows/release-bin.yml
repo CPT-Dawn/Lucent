@@ -4,9 +4,9 @@ name: Release binaries
 # system, attaches the tarballs to the GitHub Release, then publishes lucent
 # (aur-update.yml) and lucent-bin to the AUR from those exact assets.
 #
-# Publishing a GitHub Release for a signed tag starts it. security-release.yml
-# calls it for an automatic release, with the commit to build: there is no tag or
-# release yet, and the publish job makes both. release-check.yml calls it with
+# security-release.yml calls it for every automatic release, with the commit to
+# build: there is no tag or release yet, and the publish job makes both.
+# Publishing a GitHub Release by hand, for a signed tag, starts it too. release-check.yml calls it with
 # dry_run, which publishes nothing.
 
 on:
@@ -126,7 +126,7 @@ jobs:
             done
 
       - name: Smoke test
-        run: ./target/release/lucent --default-config | grep -q '^\['
+        run: grep -q '^\[' <<< "$(./target/release/lucent --default-config)"
 
       - name: Package
         run: .ci/.github/scripts/package_release.sh "$RELEASE_TAG" "${{ matrix.arch }}"
@@ -217,6 +217,20 @@ jobs:
       id-token: write # sign the build provenance attestation
       attestations: write
     steps:
+      - if: inputs.ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .ci
+          fetch-depth: 0 # every tag
+          persist-credentials: false
+
+      - name: Check that this is still the next release
+        if: inputs.ref
+        working-directory: .ci
+        env:
+          REF: ${{ inputs.ref }}
+        run: .github/scripts/security_release.sh may-publish "$RELEASE_TAG" "$REF"
+
       - name: Download artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -229,7 +243,7 @@ jobs:
         with:
           subject-path: dist/*.tar.gz
 
-      # A signed release brings its tag. An automatic one gets it here, now that
+      # A release made by hand brings its tag. An automatic one gets it here, now that
       # everything above has passed. A tag made with this token starts nothing.
       - if: inputs.ref
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -364,7 +378,7 @@ jobs:
       - name: Commit and push AUR changes
         working-directory: aur-repo
         env:
-          HOW: ${{ inputs.ref && ' (automatic security release)' || '' }}
+          HOW: ${{ inputs.ref && ' (automatic release)' || '' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -378,5 +392,11 @@ jobs:
 
           pkgver=$(awk -F= '/^pkgver=/{print $2}' PKGBUILD)
           pkgrel=$(awk -F= '/^pkgrel=/{print $2}' PKGBUILD)
+          # Starting an old run again must not take users back.
+          have=$(git show HEAD:PKGBUILD | awk -F= '/^pkgver=/{gsub(/ /, "", $2); print $2}')
+          if [[ "$(printf '%s\n%s\n' "$have" "$pkgver" | sort -V | tail -n1)" != "$pkgver" ]]; then
+            echo "The AUR already has $have, which is newer than $pkgver." >&2
+            exit 1
+          fi
           git commit -m "lucent-bin: update to ${pkgver}-${pkgrel}${HOW}"
           git push origin HEAD:master

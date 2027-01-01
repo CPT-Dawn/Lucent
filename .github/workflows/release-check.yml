@@ -9,6 +9,8 @@ on:
       - ".github/scripts/**"
       - ".github/workflows/release-check.yml"
       - ".github/workflows/security-release.yml"
+      - ".github/workflows/release-pr.yml"
+      - ".github/workflows/ci.yml"
       - ".github/workflows/release-bin.yml"
       - ".github/workflows/aur-update.yml"
       - "packaging/**"
@@ -45,7 +47,7 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           cd .github/scripts
-          shellcheck -x release_lib.sh security_release.sh release_pr.sh check_branch.sh start_installed.sh test_release_scripts.sh
+          shellcheck -x release_lib.sh security_release.sh release_pr.sh release_issues.sh check_branch.sh start_installed.sh test_release_scripts.sh
 
       - name: Test
         run: .github/scripts/test_release_scripts.sh
@@ -54,7 +56,7 @@ jobs:
         run: |
           export OUT=/tmp/plan
           mkdir "$OUT"
-          .github/scripts/security_release.sh plan | tee "$OUT/plan"
+          NOW=true .github/scripts/security_release.sh plan | tee "$OUT/plan"
           if [ -f "$OUT/notes.md" ]; then cat "$OUT/notes.md" >> "$GITHUB_STEP_SUMMARY"; fi
           # Exercises this repository's own changelog and version files.
           good=$(git tag --list 'v*' --sort=-v:refname | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | sed -n 2p)

@@ -58,24 +58,56 @@ Use [conventional commits](https://www.conventionalcommits.org/) (`fix(osd): …
 
 ## Releases
 
-A maintainer signs a `vX.Y.Z` tag and publishes a GitHub Release for it. [`release-bin.yml`](.github/workflows/release-bin.yml) then builds the tarballs, installs and starts both packages on a clean Arch system, and publishes the `lucent` and `lucent-bin` AUR packages.
+Releases go out by themselves. [`security-release.yml`](.github/workflows/security-release.yml) runs after every audit of `main`, daily at least, and releases the first of these that applies:
 
-[`release-pr.yml`](.github/workflows/release-pr.yml) keeps a pull request open with the next version and its [CHANGELOG.md](CHANGELOG.md) section. To release, merge it and run the commands it gives. What you write under Unreleased becomes the section.
+| What | When | What is in it |
+| --- | --- | --- |
+| `main` has a version that isn't tagged | At once. The owner merged the release pull request | `main` as it is |
+| The last release has a known vulnerability, and `main` has the fix | The same day | The last release with only the vulnerable crates updated |
+| Something else that ships has changed | Once the last release is a week old | All of `main` |
 
-### Automatic security releases
+Ordinary changes wait for a week so that AUR users get one update with all of them instead of one per merge. Changes to CI, docs, tests and dev-dependencies never cause a release. `UNSHIPPED` in [`release_config.sh`](.github/scripts/release_config.sh) lists those paths.
 
-[`security-release.yml`](.github/workflows/security-release.yml) releases a security fix without waiting for a maintainer. It runs after every audit of `main`, daily at least:
+Every release goes through the same steps, one release at a time:
 
-1. It audits the last release, as shipped. Only RustSec vulnerabilities in crates the packages contain count, and `deny.toml` can ignore one with a reason.
-2. If `main` already has the fixed versions, it takes the last release, changes those crates in `Cargo.lock` to what `main` uses, and bumps the patch version. Nothing else that is unreleased on `main` goes into the packages. The commit does take `main`'s workflow files: GitHub won't let a workflow push older ones.
-3. That exact commit has to pass the tests, and its packages have to install and start on a clean Arch system.
-4. Then it tags the commit, publishes it like any other release, merges the tag back into `main`, and opens an issue that says what shipped.
+1. The release is one commit with the new version and its [CHANGELOG.md](CHANGELOG.md) section. What you write under Unreleased becomes the section.
+2. That exact commit has to pass the tests, and its packages have to install and start on a clean Arch system. If anything fails, nothing is published and an issue asks for the owner. The next daily run tries again.
+3. Then [`release-bin.yml`](.github/workflows/release-bin.yml) tags the commit, publishes the tarballs with a build attestation, and updates the `lucent` and `lucent-bin` AUR packages.
+4. The tag is merged back into `main`.
 
-It stands back and opens an issue when the fix needs more than `Cargo.lock`, when `main` holds a version that isn't tagged yet, or after three automatic releases in a week.
+The version follows the commits since the last release: a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) makes it a major one, a `feat:` a minor one, anything else a patch.
+
+### The release pull request
+
+[`release-pr.yml`](.github/workflows/release-pr.yml) keeps a pull request open that shows the next ordinary release. Nobody has to merge it. Merging it releases that version the same day.
+
+A major version goes out only that way. An issue assigned to the owner links the pull request, and merging it is the whole approval. Until then security fixes still go out, and everything else waits.
+
+### Security fixes
+
+Only RustSec vulnerabilities in crates the packages contain count, and `deny.toml` can ignore one with a reason. The release takes the last one, changes those crates in `Cargo.lock` to what `main` uses, and bumps the patch version. The commit also takes `main`'s workflow files, because GitHub won't let a workflow push older ones. When the fix needs more than `Cargo.lock`, all of `main` is released that day instead.
+
+### When it stops
+
+An issue named "A release needs you" says why and what to do. It opens when a release fails, after three automatic releases in a week, when `main`'s dependencies have a vulnerability the last release doesn't, or when someone changed the release pull request by hand.
 
 ```sh
-gh workflow disable security-release.yml                     # stop it (enable turns it back on)
+gh workflow disable security-release.yml                     # stop every automatic release (enable turns it back on)
 gh workflow run security-release.yml -f undo=v2.2.1          # ship that version again as the newest
+gh workflow run security-release.yml -f now=true             # release main without waiting for the week to end
+gh workflow run security-release.yml -f now=true -f dry_run=true   # build, test and install it, publish nothing
 ```
 
-An undo also pauses automatic releases until the next signed one. Pin or ignore the bad update on `main` before that.
+An undo also pauses automatic releases until the release pull request is merged. Revert or pin what was bad on `main` before that.
+
+### By hand
+
+Disable `security-release.yml` first, or it releases the new version as soon as `main` has it. Then bump `Cargo.toml`, run `cargo update -p lucent`, turn the Unreleased section into `## [X.Y.Z] - <date>` with its link at the bottom, and commit `chore(release): prepare for vX.Y.Z`. When CI is green:
+
+```sh
+git tag -s vX.Y.Z -m "Lucent X.Y.Z"
+git push origin vX.Y.Z
+gh release create vX.Y.Z --verify-tag --title "Lucent X.Y.Z" --notes-file NOTES.md
+```
+
+Publishing the release, not the tag, starts `release-bin.yml`.
