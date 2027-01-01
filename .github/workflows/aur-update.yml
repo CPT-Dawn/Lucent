@@ -1,8 +1,23 @@
 name: Update AUR Package
 
+# Publishes lucent, built from the tag's source archive. release-bin.yml calls
+# it once the release's packages have been installed and started. Run it by hand
+# to publish a tag again. No dependency's code runs here, near the AUR key.
+
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag (example: v1.0.0)"
+        type: string
+        required: true
+      automatic:
+        description: "Nobody signed this release; the commit message says so"
+        type: boolean
+        default: false
+    secrets:
+      AUR_SSH_PRIVATE_KEY:
+        required: true
   workflow_dispatch:
     inputs:
       tag:
@@ -28,7 +43,7 @@ jobs:
         shell: bash
         # Passed as a variable, so a typed tag can't run as shell code.
         env:
-          RELEASE_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           tag="$RELEASE_TAG"
@@ -42,11 +57,12 @@ jobs:
 
       - name: Configure SSH for AUR
         shell: bash
+        env:
+          key_raw: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.ssh"
 
-          key_raw='${{ secrets.AUR_SSH_PRIVATE_KEY }}'
           if [[ -z "$key_raw" ]]; then
             echo "AUR_SSH_PRIVATE_KEY is empty." >&2
             exit 1
@@ -97,6 +113,8 @@ jobs:
       - name: Commit and push AUR changes
         shell: bash
         working-directory: aur-repo
+        env:
+          HOW: ${{ inputs.automatic && ' (automatic security release)' || '' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -112,5 +130,5 @@ jobs:
           pkgver=${pkgver// /}
 
           pkgrel=$(awk -F= '/^pkgrel=/{print $2}' PKGBUILD)
-          git commit -m "lucent: update to ${pkgver}-${pkgrel}"
+          git commit -m "lucent: update to ${pkgver}-${pkgrel}${HOW}"
           git push origin master

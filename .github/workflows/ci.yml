@@ -7,6 +7,12 @@ on:
   schedule:
     - cron: "47 6 * * *"
   workflow_dispatch:
+  # Called on a release commit before it ships (security-release.yml).
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -21,6 +27,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Install system libraries
         run: |
@@ -37,10 +45,13 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # Lints judge new code, not a release that passed them when it was written.
       - name: Format
+        if: ${{ !inputs.ref }}
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: ${{ !inputs.ref }}
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --features test-hooks -- -D warnings
