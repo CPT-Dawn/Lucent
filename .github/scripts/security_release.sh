@@ -61,6 +61,16 @@ commit_in() { # DIR MESSAGE
   git -C "$1" -c commit.gpgsign=false commit --quiet --all --message "$2"
 }
 
+# A release keeps its own code but takes main's workflow files: GITHUB_TOKEN may
+# only push ones that a branch has, and an older release's are on none. No
+# package contains them.
+workflows_from_main() { # TREE
+  local main
+  main=$(git rev-parse HEAD)
+  git -C "$1" rm -r --quiet --ignore-unmatch .github/workflows
+  git -C "$1" checkout --quiet "$main" -- .github/workflows
+}
+
 # Bumps the version in TREE, writes its changelog section and commits both.
 release_commit() { # TREE NEW PREVIOUS
   local tree=$1 new=$2 previous=$3
@@ -146,6 +156,7 @@ plan() {
   found=$(vulnerabilities "$tree" | cut -f1-3 | tr '\t' ' ' | paste -sd',')
   [ -z "$found" ] || finish none "main still has $found"
 
+  workflows_from_main "$tree"
   commit_in "$tree" "fix(deps): update $(cut -f3 "$OUT/fixes.tsv" | listed) for $(cut -f1 "$OUT/fixes.tsv" | listed)
 
 $(cut -f1,2 "$OUT/fixes.tsv" | sed 's/\t/: /')"
@@ -178,6 +189,7 @@ undo() {
   git worktree add --quiet --detach "$tree" "$good"
   echo "base=$good"
   git -C "$tree" checkout --quiet "$bad" -- CHANGELOG.md
+  workflows_from_main "$tree"
   commit_in "$tree" "fix: ship ${good#v} again in place of ${bad#v}"
   : > "$OUT/fixes.tsv"
   GOOD=${good#v} BAD=${bad#v}

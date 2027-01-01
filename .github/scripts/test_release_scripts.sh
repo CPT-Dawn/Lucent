@@ -46,7 +46,7 @@ export PATH="$work/bin:$PATH"
 # and itoa 1.0.10.
 project() {
   rm -rf "$work/project"
-  mkdir -p "$work/project/src" "$work/project/.github/scripts"
+  mkdir -p "$work/project/src" "$work/project/.github"/{scripts,workflows}
   cd "$work/project"
   git init --quiet --initial-branch main
   # Like a runner: nobody has told git who they are.
@@ -57,6 +57,7 @@ project() {
   echo 'Install v1.0.0, not 11.0.0.' > README.md
   echo /target > .gitignore
   touch deny.toml
+  echo old | tee .github/workflows/ci.yml > .github/workflows/gone.yml
   cp "$scripts"/{release_lib,security_release,release_pr}.sh .github/scripts/
   cat > .github/scripts/release_config.sh <<'CONFIG'
 APP=Scratch SHIPPED_CRATE=Cargo.toml BUILD_WORKFLOW=release.yml KEEP_UNRELEASED=no
@@ -74,6 +75,8 @@ CONFIG
   git commit --quiet -m "feat: first"
   git tag -a v1.0.0 -m "Scratch 1.0.0"
   echo '// unreleased' > src/feature.rs
+  echo new > .github/workflows/ci.yml
+  rm .github/workflows/gone.yml
   git add -A
   git commit --quiet -m "feat: unreleased work"
   cargo update --quiet -p itoa --precise 1.0.10
@@ -104,7 +107,8 @@ check "a fix on main is released" says action release
 check "as the next patch version" says tag v1.0.1
 check "with main's version of the crate" itoa_in "$sha" 1.0.10
 refute "without the unreleased feature" git cat-file -e "$sha:src/feature.rs"
-check "changing only what a release changes" test "$(git diff --name-only v1.0.0 "$sha" | paste -sd' ')" = "CHANGELOG.md Cargo.lock Cargo.toml README.md"
+check "changing only what a release changes" test "$(git diff --name-only v1.0.0 "$sha" | paste -sd' ')" = ".github/workflows/ci.yml .github/workflows/gone.yml CHANGELOG.md Cargo.lock Cargo.toml README.md"
+check "with main's workflow files, which GitHub insists on" git diff --quiet main "$sha" -- .github/workflows
 check "docs name the new version, and only it" test "$(git show "$sha:README.md")" = "Install v1.0.1, not 11.0.0."
 check "the tag says it is automatic" grep -q '^Released automatically .* Not signed' "$work/plan/tag.txt"
 check "the notes carry no markup from the advisory" grep -q 'Bad digits' "$work/plan/notes.md"
@@ -127,6 +131,7 @@ run security_release.sh undo v1.0.0
 sha=$(value sha)
 check "undoing makes a newer version" says tag v1.0.2
 check "with the older crate" itoa_in "$sha" 1.0.5
+check "and main's workflow files" git diff --quiet main "$sha" -- .github/workflows
 check "and keeps the withdrawn release in the changelog" grep -q '^## \[1.0.1\]' <(git show "$sha:CHANGELOG.md")
 git tag -a v1.0.2 -F "$work/plan/tag.txt" "$sha"
 run security_release.sh merge-back v1.0.2
