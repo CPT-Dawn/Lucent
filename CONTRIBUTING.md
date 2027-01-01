@@ -55,3 +55,27 @@ The vocabulary is in [GLOSSARY.md](GLOSSARY.md) and the big decisions are in [do
 ## Pull requests
 
 Use [conventional commits](https://www.conventionalcommits.org/) (`fix(osd): …`, `feat: …`). Add a line to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for anything a user would notice.
+
+## Releases
+
+A maintainer signs a `vX.Y.Z` tag and publishes a GitHub Release for it. [`release-bin.yml`](.github/workflows/release-bin.yml) then builds the tarballs, installs and starts both packages on a clean Arch system, and publishes the `lucent` and `lucent-bin` AUR packages.
+
+[`release-pr.yml`](.github/workflows/release-pr.yml) keeps a pull request open with the next version and its [CHANGELOG.md](CHANGELOG.md) section. To release, merge it and run the commands it gives. What you write under Unreleased becomes the section.
+
+### Automatic security releases
+
+[`security-release.yml`](.github/workflows/security-release.yml) releases a security fix without waiting for a maintainer. It runs after every audit of `main`, daily at least:
+
+1. It audits the last release, as shipped. Only RustSec vulnerabilities in crates the packages contain count, and `deny.toml` can ignore one with a reason.
+2. If `main` already has the fixed versions, it takes the last release, changes those crates in `Cargo.lock` to what `main` uses, and bumps the patch version. Nothing else that is unreleased on `main` goes in.
+3. That exact commit has to pass the tests, and its packages have to install and start on a clean Arch system.
+4. Then it tags the commit, publishes it like any other release, merges the tag back into `main`, and opens an issue that says what shipped.
+
+It stands back and opens an issue when the fix needs more than `Cargo.lock`, when `main` holds a version that isn't tagged yet, or after three automatic releases in a week.
+
+```sh
+gh workflow disable security-release.yml                     # stop it (enable turns it back on)
+gh workflow run security-release.yml -f undo=v2.2.1          # ship that version again as the newest
+```
+
+An undo also pauses automatic releases until the next signed one. Pin or ignore the bad update on `main` before that.

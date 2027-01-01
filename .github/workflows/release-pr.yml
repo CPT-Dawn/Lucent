@@ -1,0 +1,76 @@
+# Keeps a pull request open with everything else that is ready to ship:
+# ordinary dependency updates, fixes and features since the last release, with
+# the version and changelog done. Merging it publishes nothing. The maintainer
+# merges it and signs the tag when they like (CONTRIBUTING.md, "Releases").
+name: Release PR
+
+on:
+  schedule:
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare the next release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write # start the checks on the pull request
+      statuses: write # and report them (check_branch.sh)
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OUT: /tmp/release
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed git github-cli jq rust git-cliff
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Reads the history and lockfiles. No dependency's code runs.
+      - name: Commit the next release
+        id: prepare
+        run: |
+          git config --global --add safe.directory '*'
+          mkdir "$OUT"
+          .github/scripts/release_pr.sh | tee -a "$GITHUB_OUTPUT"
+
+      - name: Open or update the pull request
+        if: steps.prepare.outputs.ready != 'current'
+        env:
+          READY: ${{ steps.prepare.outputs.ready }}
+        run: |
+          pr=$(gh pr list --head release-next --state open --json number --jq '.[0].number // empty')
+          if [ "$READY" = false ]; then
+            if [ -n "$pr" ]; then gh pr close "$pr" --comment "Nothing is waiting for a release any more."; fi
+            exit 0
+          fi
+          # Leave it alone once someone else has committed to it.
+          if author=$(git log -1 --format=%an origin/release-next 2> /dev/null) && [ "$author" != "github-actions[bot]" ]; then
+            echo "::warning::$author has changed release-next, so it was not replaced."
+            exit 0
+          fi
+          gh auth setup-git
+          git push --force origin release-next
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "$(cat "$OUT/title")" --body-file "$OUT/body.md"
+          else
+            gh pr create --head release-next --base main --title "$(cat "$OUT/title")" --body-file "$OUT/body.md" --assignee "$GITHUB_REPOSITORY_OWNER"
+          fi
+          .github/scripts/check_branch.sh release-next ci.yml deny.yml
