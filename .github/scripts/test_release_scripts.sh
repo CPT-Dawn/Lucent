@@ -59,7 +59,7 @@ project() {
   cp "$scripts"/{release_lib,security_release,release_pr}.sh .github/scripts/
   cat > .github/scripts/release_config.sh <<'CONFIG'
 APP=Scratch SHIPPED_CRATE=Cargo.toml BUILD_WORKFLOW=release.yml KEEP_UNRELEASED=no
-VERSIONED_DOCS=(README.md)
+VERSIONED_DOCS=(README.md docs/newer.md)
 UNSHIPPED=(.github '*.md')
 release_subject() { echo "chore(release): v$1"; }
 automatic_section() { printf '## [%s] - now\n\n- Automatic.\n' "$1"; }

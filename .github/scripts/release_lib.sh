@@ -36,6 +36,7 @@ set_version() {
   sed -i "0,/^version = \"${old//./\\.}\"\$/s//version = \"$new\"/" "$dir/Cargo.toml"
   cargo update --quiet --workspace --manifest-path "$dir/Cargo.toml"
   for file in "${VERSIONED_DOCS[@]}"; do
+    [[ -f "$dir/$file" ]] || continue # an older release may not have it
     sed -i -E "s/(^|[^0-9.])${old//./\\.}\b/\1$new/g" "$dir/$file"
   done
 }
