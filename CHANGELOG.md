@@ -4,6 +4,14 @@ What changed in each release of Lucent. Each version links to its GitHub release
 
 ## Unreleased
 
+## [2.2.2] - 2027-01-01
+
+A maintenance release with updated dependencies. Nothing to change in your config.
+
+### Changed
+
+- Updated dependencies: indirect ones only.
+
 ## [2.2.1] - 2026-12-29
 
 A maintenance release with updated dependencies. Nothing to change in your config.
@@ -94,6 +102,7 @@ Lucent 2, a ground-up rewrite. The `v2.0.0` tag points at an earlier build that 
 
 First release.
 
+[2.2.2]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.2.2
 [2.2.1]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.2.1
 [2.2.0]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.2.0
 [2.1.1]: https://github.com/CPT-Dawn/Lucent/releases/tag/v2.1.1
