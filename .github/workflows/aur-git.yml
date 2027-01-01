@@ -43,6 +43,8 @@ jobs:
 
       - name: Checkout source repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # pkgver() runs during this build and rewrites pkgver in the PKGBUILD.
       - name: Build, lint and write .SRCINFO
