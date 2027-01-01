@@ -118,7 +118,7 @@ jobs:
           cp out/PKGBUILD out/.SRCINFO aur-repo/
           cd aur-repo
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "ping@cptdawn.dev"
 
           git add PKGBUILD .SRCINFO
           if git diff --cached --quiet; then

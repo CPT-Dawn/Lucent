@@ -36,12 +36,14 @@ prepared_section() { # VERSION UNRELEASED UPDATES
   echo
   if [ -s "$2" ]; then
     cat "$2"
-  else
+  elif [ -s "$3" ]; then
     echo "A maintenance release with updated dependencies. Nothing to change in your config."
     echo
     echo "### Changed"
     echo
     echo "- Updated dependencies: $(cat "$3")."
+  else
+    echo "A maintenance release: changes to the code only. Nothing to change in your config."
   fi
 }
 

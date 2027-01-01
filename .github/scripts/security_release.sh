@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Plans an automatic release (docs: CONTRIBUTING.md, Releases). Publishes nothing.
+# Plans an automatic release (docs: RELEASE_DOCS in release_lib.sh). Publishes nothing.
 #
 #   security_release.sh plan             is a release due? Then commit it
 #   security_release.sh undo v1.2.3      commit 1.2.3 again as a newer version
@@ -19,10 +19,13 @@
 #      its run died. The same commit goes through again.
 #   3. The last release isn't part of main yet. Only the merge is left to do.
 #   4. main has a version that isn't tagged: the owner merged the release pull
-#      request. main is released as it is.
+#      request. main is released as it is, unless ask_first has a reason that the
+#      pull request didn't show.
 #   5. Something that ships has changed, and the last release is a week old (or
-#      NOW is true). All of main is released, unless that is a major version:
-#      those wait for the owner to merge the release pull request.
+#      NOW is true). All of main is released, unless that is a major version
+#      or ask_first in release_config.sh has a reason: those wait for the owner
+#      to merge the release pull request. A fix for a vulnerability in one of
+#      OTHER_CRATES goes out like this too, the same day.
 #
 # plan and undo work in a worktree and write to OUT: notes.md and tag.txt. They
 # print key=value lines for GITHUB_OUTPUT:
@@ -44,14 +47,18 @@ MERGE_IT="Merge the release pull request"
 
 BASE_TREE="" # the last release, checked out
 FOUND=""     # its vulnerabilities, before anything in it is changed
-URGENT=""    # why a fix on main can't be released on its own
+ON_MAIN=""   # main's, when it has any
+ELSEWHERE="" # those of its crates with a lockfile of their own (OTHER_CRATES)
+URGENT=""    # why a fix that main has can't be released on its own
+OPEN=""      # what main still has, once it may be released
+FIXED=false  # whether main fixes one of ELSEWHERE, which takes all of main
 WHY=""       # why try_fix left a crate as it was
 
 say() { echo "$*" >&2; }
 finish() { # ACTION REASON
   local reason=$2
-  if [ "$1" = hold ] && [ -n "$FOUND" ]; then
-    reason="the last release has a known vulnerability ($(awk -F'\t' '{ print $3 " in " $1 " " $2 }' <<< "$FOUND" | listed)). $2"
+  if [ "$1" = hold ] && [ -n "$FOUND$ELSEWHERE" ]; then
+    reason="the last release has a known vulnerability ($(printf '%s\n' "$FOUND" "$ELSEWHERE" | awk -F'\t' 'NF { print $3 " in " $1 " " $2 }' | listed)). $2"
   fi
   say "$1: $reason"
   printf 'action=%s\nreason=%s\n' "$1" "$reason"
@@ -62,16 +69,24 @@ finish() { # ACTION REASON
 # crate, version, advisory, title. Dev-dependencies and other platforms don't
 # count, nor do advisories that are only notices (unmaintained, yanked, unsound).
 # main's deny.toml decides what is ignored.
-vulnerabilities() {
-  local dir=$1 log status=0
+vulnerabilities() { audit "$1/$SHIPPED_CRATE" x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; }
+# The same for the crates with a lockfile of their own. An older release may not have them.
+vulnerabilities_elsewhere() { # DIR
+  local crate
+  for crate in "${OTHER_CRATES[@]}"; do
+    if [ -f "$1/$crate" ]; then audit "$1/$crate" "$OTHER_TARGET"; fi
+  done
+}
+audit() { # MANIFEST TARGET...
+  local manifest=$1 log status=0 targets
+  targets=("${@:2}")
   log=$(mktemp)
-  cargo deny --config deny.toml --manifest-path "$dir/$SHIPPED_CRATE" --exclude-dev \
-    -t x86_64-unknown-linux-gnu -t aarch64-unknown-linux-gnu \
+  cargo deny --config deny.toml --manifest-path "$manifest" --exclude-dev "${targets[@]/#/--target=}" \
     --format json check advisories 2> "$log" > /dev/null || status=$?
   # Without its summary line, the audit didn't run to the end.
   if ! jq -eRn '[inputs | fromjson? | select(.type == "summary")] | length > 0' "$log" > /dev/null; then
     cat "$log" >&2
-    die "the audit of $dir failed (exit $status)"
+    die "the audit of $manifest failed (exit $status)"
   fi
   jq -rR 'fromjson? | select(.type == "diagnostic" and .fields.code == "vulnerability")
     | [.fields.graphs[0].Krate.name, .fields.graphs[0].Krate.version, .fields.advisory.id,
@@ -85,7 +100,7 @@ version_in_lock() { # LOCKFILE NAME OLD
     if [ "$(compat "$have")" = "$(compat "$3")" ]; then echo "$have"; return; fi
   done < <(locked < "$1" | sed -n "s/^$2@//p" | sort -rV)
 }
-version_on_main() { version_in_lock Cargo.lock "$1" "$2"; } # NAME OLD
+version_on_main() { version_in_lock "$LOCK" "$1" "$2"; } # NAME OLD
 
 commit_in() { # DIR MESSAGE
   git -C "$1" -c commit.gpgsign=false commit --quiet --all --message "$2"
@@ -101,14 +116,24 @@ workflows_from_main() { # TREE
   git -C "$1" checkout --quiet "$main" -- .github/workflows
 }
 
+# A release from before the changelog had its present form takes main's, without
+# what is unreleased.
+give_changelog() { # TREE RELEASED
+  if grep -qF "## [$2]" "$1/CHANGELOG.md" 2> /dev/null; then return 0; fi
+  git show HEAD:CHANGELOG.md > "$1/CHANGELOG.md"
+  take_unreleased "$1/CHANGELOG.md" > /dev/null
+  git -C "$1" add CHANGELOG.md
+}
+
 # Bumps the version in TREE, writes its changelog section and commits both.
 release_commit() { # TREE NEW PREVIOUS
   local tree=$1 new=$2 previous=$3
   set_version "$tree" "$new"
   (cd "$tree" && automatic_section "$new" "$OUT/fixes.tsv") > "$OUT/section.md"
   [ -s "$OUT/section.md" ] || die "the changelog section is empty"
+  give_changelog "$tree" "$previous"
   add_changelog "$tree" "$OUT/section.md" "$new" "$previous"
-  cargo metadata --locked --format-version 1 --manifest-path "$tree/Cargo.toml" > /dev/null
+  cargo metadata --locked --format-version 1 --manifest-path "$tree/$MANIFEST" > /dev/null
   commit_in "$tree" "$(release_subject "$new")"
   describe "$tree" "$new"
 }
@@ -144,27 +169,31 @@ ordinary_notes() { # DIR NEW
 }
 
 # The commit that gave main its version.
-version_commit() { git log -1 --first-parent --format=%H -G'^version = ' -- Cargo.toml; }
+version_commit() { git log -1 --first-parent --format=%H -G'^version = ' -- "$MANIFEST"; }
 
 # Whether COMMIT is a release pull request that the owner merged. Only GitHub's
-# own record counts, not what a commit says.
+# own record counts, not what a commit says. Sets MERGED_HEAD to its last commit.
 owner_merged() { # COMMIT
-  local commit=$1 number by
+  local commit=$1 number by merged
   number=$(gh api "repos/$REPO/commits/$commit/pulls" --jq '[.[] | select(.merged_at != null and .head.ref == "release-next" and .head.repo.full_name == .base.repo.full_name)][0].number // empty') ||
     die "can't read which pull request $commit came from"
   [ -n "$number" ] || return 1
-  by=$(gh api "repos/$REPO/pulls/$number" --jq .merged_by.login) || die "can't read who merged #$number"
+  merged=$(gh api "repos/$REPO/pulls/$number" --jq '"\(.merged_by.login) \(.head.sha)"') || die "can't read who merged #$number"
+  read -r by MERGED_HEAD <<< "$merged"
   [ "$by" = "${REPO%%/*}" ]
 }
 
 # Holds the release when main's dependencies are worse than the last release's.
 audit_main() { # BASE
-  local has worse
-  has=$(vulnerabilities .)
-  worse=$(LC_ALL=C comm -13 <(cut -f1,3 <<< "$FOUND" | LC_ALL=C sort -u) <(cut -f1,3 <<< "$has" | LC_ALL=C sort -u) | tr '\t' ' ' | paste -sd',')
+  local has worse crate
+  has=$(vulnerabilities . && vulnerabilities_elsewhere .)
+  OPEN=$(awk -F'\t' 'NF { print $3 " in " $1 " " $2 }' <<< "$has" | listed)
+  worse=$(LC_ALL=C comm -13 <(printf '%s\n' "$FOUND" "$ELSEWHERE" | cut -f1,3 | LC_ALL=C sort -u) <(cut -f1,3 <<< "$has" | LC_ALL=C sort -u) | tr '\t' ' ' | paste -sd',')
   [ -z "$worse" ] || finish hold "main has a vulnerability that $1 doesn't: $worse."
-  cargo deny --config deny.toml --manifest-path "$SHIPPED_CRATE" check bans licenses sources >&2 ||
-    finish hold "cargo-deny refuses main's dependencies (bans, licenses or sources)."
+  for crate in "$SHIPPED_CRATE" "${OTHER_CRATES[@]}"; do
+    cargo deny --config deny.toml --manifest-path "$crate" check bans licenses sources >&2 ||
+      finish hold "cargo-deny refuses main's dependencies (bans, licenses or sources)."
+  done
 }
 
 # A run that died after the tag leaves a release that not everybody gets. The
@@ -173,9 +202,9 @@ finish_release() { # BASE
   local base=$1 missing message kind=ordinary tree
   missing=$(missing_from "$base" | listed)
   [ -n "$missing" ] || return 0
-  message=$(git for-each-ref --format='%(contents)' "refs/tags/$base")
+  message=$(tag_message "$base")
   grep -q '^Released automatically' <<< "$message" ||
-    finish hold "$base was tagged by hand but never reached $missing. Publish it (CONTRIBUTING.md, Releases)."
+    finish hold "$base was tagged by hand but never reached $missing. Publish it ($RELEASE_DOCS)."
   if grep -q '^Fixes: ' <<< "$message"; then kind=security; fi
   if grep -q '^Undoes: ' <<< "$message"; then kind=undo; fi
   tree=$(mktemp -d)/$APP
@@ -186,6 +215,26 @@ finish_release() { # BASE
   finish release "$base is tagged but never reached $missing"
 }
 
+# The same as asks, in plan: a rule that fails holds the release.
+must_ask() { # BASE
+  asks "$1"
+  [ "$ASKS_FAILED" = false ] || finish hold "ask_first in release_config.sh failed, so nobody knows whether this release needs the owner's yes. Fix it."
+}
+
+# Holds main's version NEW, which ask_first has a reason (ASKS) for, unless the
+# owner merged a release pull request that showed them all of it.
+check_yes() { # NEW COMMIT
+  local new=$1 seen by_hand="Release it by hand ($RELEASE_DOCS)."
+  owner_merged "$2" || finish hold "$new waits for the owner's yes ($ASKS), and it didn't reach main through a release pull request that the owner merged. $by_hand"
+  # The commit of main that the pull request was written for. Looked for in what
+  # main was before the merge: a merge commit brings the branch's own along.
+  seen=$(gh api "repos/$REPO/commits/$MERGED_HEAD" --jq '.parents[0].sha') || die "can't read what the release pull request was written for"
+  git merge-base --is-ancestor "$seen" "$2^" 2> /dev/null ||
+    finish hold "$new waits for the owner's yes ($ASKS), and its release pull request was changed by hand, so it may not have shown that. $by_hand"
+  must_ask "$seen"
+  [ -z "$ASKS" ] || finish hold "$new has changes that need the owner's yes ($ASKS), and they came after its release pull request was written. $by_hand"
+}
+
 # main has a version that isn't tagged yet: release that commit.
 release_main() { # BASE
   local base=$1 new needed commit
@@ -194,14 +243,16 @@ release_main() { # BASE
   older "${base#v}" "$new" || finish hold "main is at $new although $base is out. Give it a newer version."
   commit=$(version_commit)
   if undid_a_release "$base" && ! git merge-base --is-ancestor "$base" "$commit^"; then
-    finish hold "$base undid a release after main got the version $new, so automatic releases are paused. Release it by hand once main no longer has what was bad (CONTRIBUTING.md, Releases)."
+    finish hold "$base undid a release after main got the version $new, so automatic releases are paused. Release it by hand once main no longer has what was bad ($RELEASE_DOCS)."
   fi
   needed=$(next_version "$base")
   if is_major "$new" "$base"; then
-    owner_merged "$commit" || finish hold "$new is a major version, and it didn't reach main through a release pull request that the owner merged. Release it by hand (CONTRIBUTING.md, Releases)."
+    owner_merged "$commit" || finish hold "$new is a major version, and it didn't reach main through a release pull request that the owner merged. Release it by hand ($RELEASE_DOCS)."
   elif is_major "$needed" "$base"; then
-    finish hold "main is at $new, but it has a breaking change since $base. Give it a major version and release it by hand (CONTRIBUTING.md, Releases)."
+    finish hold "main is at $new, but it has a breaking change since $base. Give it a major version and release it by hand ($RELEASE_DOCS)."
   fi
+  must_ask "$base"
+  if [ -n "$ASKS" ]; then check_yes "$new" "$commit"; fi
   audit_main "$base"
   ordinary_notes . "$new"
   echo "kind=ordinary"
@@ -212,26 +263,34 @@ release_main() { # BASE
 # Releases all of main, when it is time. A fix that can't be released on its own
 # (URGENT) doesn't wait for the week to end.
 release_ordinary() { # BASE
-  local base=$1 new tree author left
-  if [ -n "$URGENT" ]; then
-    left=$(vulnerabilities . | cut -f1-3 | tr '\t' ' ' | paste -sd',')
-    [ -z "$left" ] || finish hold "$URGENT main still has $left."
-  fi
+  local base=$1 new tree author waits=""
   ships_something_new "$base" || finish none "nothing that ships has changed since $base"
   new=$(next_version "$base")
   if undid_a_release "$base"; then
     finish hold "$base undid a release, so automatic releases are paused. $MERGE_IT to start them again with $new, once main no longer has what was bad."
   fi
+  must_ask "$base"
   if is_major "$new" "$base"; then
-    [ -z "$URGENT" ] || finish hold "$URGENT The fix is in $new, a major version. $MERGE_IT to release it."
-    finish none "$new is a major version and waits for the owner to merge the release pull request"
+    waits="is a major version"
+  elif [ -n "$ASKS" ]; then
+    waits="needs the owner's yes ($ASKS)"
+  fi
+  author=$(changed_by_hand)
+  if [ -n "$waits" ]; then
+    if [ -n "$author" ]; then
+      finish hold "${URGENT:+$URGENT }$new $waits, and $author has changed the release pull request by hand, so it may not show that. Delete its branch release-next to have it written anew."
+    fi
+    if [ -n "$URGENT" ] || [ "$FIXED" = true ]; then
+      finish hold "${URGENT:+$URGENT }The fix is in $new, which $waits. $MERGE_IT to release it."
+    fi
+    finish none "$new $waits and waits for the owner to merge the release pull request"
   fi
   if [ -z "$URGENT" ] && [ "$NOW" != true ] && [ "$(date +%s)" -lt "$(due "$base")" ]; then
     finish none "$new waits until $base is a week old, on $(date -u -d "@$(due "$base")" +%F)"
   fi
   if too_many; then finish hold "$TOO_MANY"; fi
-  if author=$(git log -1 --format=%ae origin/release-next 2> /dev/null) && [ "$author" != "$GIT_AUTHOR_EMAIL" ]; then
-    finish hold "someone has changed the release pull request by hand. $MERGE_IT to release $new as it says there, or delete its branch release-next."
+  if [ -n "$author" ]; then
+    finish hold "$author has changed the release pull request by hand. $MERGE_IT to release $new as it says there, or delete its branch release-next."
   fi
   audit_main "$base"
 
@@ -239,24 +298,27 @@ release_ordinary() { # BASE
   git worktree add --quiet --detach "$tree" HEAD
   prepare_release "$tree" "$new" "$base"
   ordinary_notes "$tree" "$new"
+  if [ -n "$OPEN" ] && { [ -n "$URGENT" ] || [ "$FIXED" = true ]; }; then still_open "$OPEN" >> "$OUT/notes.md"; fi
   echo "kind=ordinary"
   describe "$tree" "$new"
   finish release "$new has what changed since $base"
 }
-
-undid_a_release() { grep -q '^Undoes: ' <<< "$(git for-each-ref --format='%(contents)' "refs/tags/$1")"; } # TAG
 
 # Whether the AUR has had enough releases for a week.
 TOO_MANY="there were already $MAX_PER_WEEK or more automatic releases in the last 7 days."
 too_many() {
   local recent
   recent=$(git for-each-ref --format='%(creatordate:unix) %(contents)' 'refs/tags/v*' |
-    awk -v since="$(($(date +%s) - 7 * 86400))" '/^[0-9]+ / { day = $1 } /^Released automatically/ && day > since { n++ } END { print n + 0 }')
+    awk -v since="$(($(date +%s) - 7 * 86400))" '/^[0-9]+ / { day = $1 } /^Released automatically/ && day > since { n++ } END { print n + 0 }') || die "can't count the releases of the last week"
   [ "$recent" -ge "$MAX_PER_WEEK" ]
 }
 
 plan() {
-  local base version
+  local base version crate
+  # A wrong name would otherwise pass for a crate that the last release lacks.
+  for crate in "$MANIFEST" "$SHIPPED_CRATE" "${OTHER_CRATES[@]}"; do
+    [ -f "$crate" ] || die "release_config.sh names $crate, which isn't there"
+  done
   base=$(latest_tag)
   [ -n "$base" ] || finish none "nothing has been released yet"
   echo "base=$base"
@@ -266,8 +328,11 @@ plan() {
 
   if [ -n "$FOUND" ]; then
     say "$base ships:"; say "$FOUND"
+    ON_MAIN=$(vulnerabilities .)
     if ! undid_a_release "$base"; then release_fix "$base"; fi
   fi
+  ELSEWHERE=$(vulnerabilities_elsewhere "$BASE_TREE")
+  if fixed_elsewhere; then FIXED=true NOW=true; fi
   finish_release "$base"
   if ! git merge-base --is-ancestor "$base" HEAD; then
     printf 'version=%s\ntag=%s\n' "${base#v}" "$base"
@@ -276,6 +341,17 @@ plan() {
   version=$(version_in .)
   if [ "v$version" != "$base" ]; then release_main "$base"; fi
   release_ordinary "$base"
+}
+
+# Whether main fixes a vulnerability in a crate with a lockfile of its own. Such
+# a fix only goes out with all of main, and it doesn't wait for the week to end.
+fixed_elsewhere() {
+  local has fixed
+  [ -n "$ELSEWHERE" ] || return 1
+  has=$(vulnerabilities_elsewhere .) || die "can't audit main"
+  fixed=$(fixed_between "$ELSEWHERE" "$has") || die "can't compare main's vulnerabilities"
+  [ -n "$fixed" ] || return 1
+  say "main fixes:"; say "$fixed"
 }
 
 # "crate, versions Cargo sees as one, advisory" for each vulnerability on stdin:
@@ -287,52 +363,67 @@ flaws() {
   done | LC_ALL=C sort -u
 }
 
+# What BEFORE has and AFTER has less of, as "crate, advisory" lines. Both are
+# lists of vulnerabilities. Another version with the same one fixes nothing.
+fixed_between() { # BEFORE AFTER
+  awk -F'\t' '
+    after { left[$1 "\t" $3]++; next }
+    { had[$1 "\t" $3]++ }
+    END { for (flaw in had) if (left[flaw] + 0 < had[flaw]) print flaw }' \
+    <(flaws <<< "$1") after=1 <(flaws <<< "$2") | LC_ALL=C sort
+}
+
 # Moves CRATE, flagged at version OLD, to the version main has. On return WHY is
 # empty, or says why the crate had to stay as it was. Then URGENT is set too if
-# releasing all of main could fix it.
+# releasing all of main would fix it.
 try_fix() { # TREE BASE CRATE OLD
-  local tree=$1 base=$2 crate=$3 old=$4 new stray before left
+  local tree=$1 base=$2 crate=$3 old=$4 new stray before left own fixed
   WHY=""
-  new=$(version_on_main "$crate" "$old")
-  if [ -z "$new" ]; then
-    WHY="needs more than a new lockfile version"
-  elif ! older "$old" "$new"; then
-    WHY="has no fix on main yet"
-    return 0
-  fi
+  own=$(flaws <<< "$FOUND" | awk -F'\t' -v crate="$crate" -v part="$(compat "$old")" '$1 == crate && $2 "" == part')
   before=$(mktemp)
-  cp "$tree/Cargo.lock" "$before"
-  if [ -z "$WHY" ] && ! cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$crate@$old" --precise "$new"; then
+  cp "$tree/$LOCK" "$before"
+  new=$(version_on_main "$crate" "$old")
+  if [ -z "$new" ] || ! older "$old" "$new"; then
+    WHY="needs more than a new lockfile version"
+  elif ! cargo update --quiet --manifest-path "$tree/$MANIFEST" -p "$crate@$old" --precise "$new"; then
     WHY="can't move to $new without other changes"
-  fi
-  if [ -z "$WHY" ]; then
+  else
     # Companions come along (zbus brings zbus_macros). Each must be a version
     # main has too, so nothing ships that main never tested.
     while read -r stray; do
       new=$(version_on_main "${stray%@*}" "${stray#*@}")
-      [ -n "$new" ] && cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$stray" --precise "$new" || true
+      [ -n "$new" ] && cargo update --quiet --manifest-path "$tree/$MANIFEST" -p "$stray" --precise "$new" || true
     done < <(strays "$tree" "$base")
     stray=$(strays "$tree" "$base" | paste -sd' ')
-    if [ -n "$stray" ]; then WHY="would bring versions main never tested ($stray)"; fi
+    left=$(vulnerabilities "$tree" | flaws)
+    if [ -n "$stray" ]; then
+      WHY="would bring versions main never tested ($stray)"
+    elif [ -n "$(LC_ALL=C comm -13 <(flaws <<< "$FOUND") <(echo "$left"))" ]; then
+      WHY="has another vulnerability in main's version"
+    elif [ "$(LC_ALL=C comm -12 <(echo "$own") <(echo "$left"))" = "$own" ]; then
+      WHY="has the same vulnerability in main's version"
+    fi
   fi
-  if [ -n "$WHY" ]; then
-    URGENT="$crate $old $WHY."
-  else
-    left=$(vulnerabilities "$tree")
-    left=$(LC_ALL=C comm -13 <(flaws <<< "$FOUND") <(flaws <<< "$left"))
-    if [ -n "$left" ]; then WHY="has another vulnerability in main's version"; fi
-  fi
-  if [ -n "$WHY" ]; then cp "$before" "$tree/Cargo.lock"; fi
+  if [ -z "$WHY" ]; then return 0; fi
+  cp "$before" "$tree/$LOCK"
+  # What main ships decides, not its lockfile: that also has what only the tests
+  # use, and a fix can be an older version or none at all.
+  fixed=$(LC_ALL=C comm -12 <(cut -f1,3 <<< "$own" | LC_ALL=C sort) <(fixed_between "$FOUND" "$ON_MAIN"))
+  if [ -z "$fixed" ]; then WHY="has no fix on main yet"; return 0; fi
+  # cargo fails in the same way when it can't read crates.io, and that is no
+  # reason to release all of main.
+  cargo update --quiet --dry-run --manifest-path "$tree/$MANIFEST" -p "$crate@$old" || die "can't look for updates of $crate"
+  URGENT+="${URGENT:+ }$crate $old $WHY."
 }
 
 # Releases the last release with only its vulnerable crates updated: each one
 # that main has a fix for, whatever the others need. Returns when there is none,
 # or when the fix can't go out like that (URGENT).
 release_fix() { # BASE
-  local base=$1 tree=$BASE_TREE left crate old id title new open=""
+  local base=$1 tree=$BASE_TREE left crate old id title new open="" along
   while read -r crate old; do
     # An earlier crate may have brought this one along.
-    grep -qxF "$crate@$old" <<< "$(locked < "$tree/Cargo.lock")" || continue
+    grep -qxF "$crate@$old" <<< "$(locked < "$tree/$LOCK")" || continue
     try_fix "$tree" "$base" "$crate" "$old"
     if [ -n "$WHY" ]; then say "$crate $old $WHY"; fi
   done < <(cut -f1,2 <<< "$FOUND" | tr '\t' ' ' | sort -u)
@@ -340,17 +431,20 @@ release_fix() { # BASE
   left=$(vulnerabilities "$tree" | flaws)
   : > "$OUT/fixes.tsv"
   while IFS=$'\t' read -r crate old id title; do
+    new=$(version_in_lock "$tree/$LOCK" "$crate" "$old")
     if grep -qxF "$crate"$'\t'"$(compat "$old")"$'\t'"$id" <<< "$left"; then
-      open+="$id in $crate $old"$'\n'
+      open+="$id in $crate $new"$'\n'
       continue
     fi
-    new=$(version_in_lock "$tree/Cargo.lock" "$crate" "$old")
     printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$title" "$crate" "$old" "${new:-none}" >> "$OUT/fixes.tsv"
   done <<< "$FOUND"
   [ -s "$OUT/fixes.tsv" ] || return 0
   open=$(sed '/^$/d' <<< "$open" | listed)
-  [ "$(git -C "$tree" diff --name-only)" = Cargo.lock ] || die "the update changed more than Cargo.lock"
+  [ "$(git -C "$tree" diff --name-only)" = "$LOCK" ] || die "the update changed more than $LOCK"
   if too_many; then URGENT=$TOO_MANY; return 0; fi
+  # What else the lockfile has that the last release's hadn't.
+  along=$(LC_ALL=C comm -13 <({ git show "$base:$LOCK" | locked; awk -F'\t' '{ print $3 "@" $5 }' "$OUT/fixes.tsv"; } | LC_ALL=C sort -u) \
+    <(locked < "$tree/$LOCK") | tr @ ' ' | listed)
 
   workflows_from_main "$tree"
   commit_in "$tree" "fix(deps): update $(cut -f3 "$OUT/fixes.tsv" | listed) for $(cut -f1 "$OUT/fixes.tsv" | listed)
@@ -366,21 +460,25 @@ $(cut -f1,2 "$OUT/fixes.tsv" | sed 's/\t/: /')"
     echo "| Package | Update | Fixes |"
     echo "| --- | --- | --- |"
     awk -F'\t' '{ printf "| %s | %s → %s | [%s](https://rustsec.org/advisories/%s.html): %s |\n", $3, $4, $5, $1, $1, $2 }' "$OUT/fixes.tsv"
-    if [ -n "$open" ]; then
+    if [ -n "$along" ]; then
       echo
-      echo "**Still open:** $open. This version has it as much as the last one."
+      echo "These came along with them: $along."
     fi
+    if [ -n "$open" ]; then still_open "$open"; fi
   } > "$OUT/notes.md"
   echo "kind=security"
   release_commit "$tree" "$(next_patch "$base")" "${base#v}"
   finish release "$base ships $(cut -f1 "$OUT/fixes.tsv" | sort -u | paste -sd' '), fixed on main${open:+; still open: $open}"
 }
 
+# The part of the notes that names what a security release doesn't fix.
+still_open() { printf '\n**Still open:** %s. This version has it as much as the last one.\n' "$1"; }
+
 # Versions in TREE's lockfile that are neither in the release BASE nor on main.
 strays() { # TREE BASE
-  locked < "$1/Cargo.lock" |
-    LC_ALL=C comm -23 - <(git show "$2:Cargo.lock" | locked) |
-    LC_ALL=C comm -23 - <(locked < Cargo.lock)
+  locked < "$1/$LOCK" |
+    LC_ALL=C comm -23 - <(git show "$2:$LOCK" | locked) |
+    LC_ALL=C comm -23 - <(locked < "$LOCK")
 }
 
 undo() {
@@ -392,7 +490,9 @@ undo() {
   tree=$(mktemp -d)/$APP
   git worktree add --quiet --detach "$tree" "$good"
   echo "base=$good"
-  git -C "$tree" checkout --quiet "$bad" -- CHANGELOG.md
+  # Every release so far stays listed. give_changelog helps one that has no list.
+  git -C "$tree" rm --quiet --ignore-unmatch CHANGELOG.md
+  if git cat-file -e "$bad:CHANGELOG.md" 2> /dev/null; then git -C "$tree" checkout --quiet "$bad" -- CHANGELOG.md; fi
   workflows_from_main "$tree"
   commit_in "$tree" "fix: ship ${good#v} again in place of ${bad#v}"
   : > "$OUT/fixes.tsv"
@@ -428,6 +528,7 @@ may_publish() { # TAG SHA
 # has never been published has no PKGBUILD yet.
 may_replace() { # DIR NEW
   local have
+  git -C "$1" rev-parse --git-dir > /dev/null || die "$1 isn't a checkout of an AUR package"
   git -C "$1" rev-parse --quiet --verify HEAD:PKGBUILD > /dev/null || return 0
   have=$(git -C "$1" show HEAD:PKGBUILD | awk -F= '/^pkgver=/ { gsub(/ /, "", $2); print $2 }')
   if older "$2" "$have"; then die "the AUR already has $have, which is newer than $2."; fi
@@ -451,7 +552,7 @@ merge_back() {
   local tag=$1 new=${1#v} mine message version previous section
   if git merge-base --is-ancestor "$tag" HEAD; then say "$tag is part of main already"; return; fi
   mine=$(version_in .)
-  message=$(git for-each-ref --format='%(contents)' "refs/tags/$tag")
+  message=$(tag_message "$tag")
   git merge --quiet --strategy ours --no-ff --no-commit "$tag"
   # A version that was merged on main but not released gives way to a security
   # release of the same number, and to any undo: what it has is offered again.
@@ -472,6 +573,7 @@ merge_back() {
     done < <(sed -n 's/^## \[\([0-9][^]]*\)\].*/\1/p' CHANGELOG.md)
     changelog_section <(git show "$tag:CHANGELOG.md") "$version" > "$section"
     add_changelog . "$section" "$version" "$previous"
+    drop_released CHANGELOG.md "$section"
   done < <(git show "$tag:CHANGELOG.md" | sed -n 's/^## \[\([0-9][^]]*\)\].*/\1/p' | sort -V)
   grep -qF "## [$new]" CHANGELOG.md || die "$tag has no changelog section"
   changelog_section <(git show "$tag:CHANGELOG.md") "$new" > "$section"

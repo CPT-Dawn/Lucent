@@ -2,7 +2,8 @@
 # dependency updates, fixes and features since the last release, with the
 # version and changelog done. security-release.yml releases the same by itself
 # once the last release is a week old. Merging the pull request releases it that
-# day. A major version goes out only that way, and an issue asks the owner for it
+# day. A major version goes out only that way, and so does one that ask_first in
+# release_config.sh has a reason for. An issue asks the owner for it
 # (CONTRIBUTING.md, "Releases").
 name: Release PR
 
@@ -28,7 +29,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      issues: write # ask the owner about a major version
+      issues: write # ask the owner for a yes
       actions: write # start the checks on the pull request
       statuses: write # and report them (check_branch.sh)
     defaults:
@@ -52,10 +53,6 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           mkdir "$OUT"
-          # Without an open pull request, prepare it anew.
-          if [ -z "$(gh pr list --head release-next --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')" ]; then
-            git update-ref -d refs/remotes/origin/release-next
-          fi
           .github/scripts/release_pr.sh | tee -a "$GITHUB_OUTPUT"
 
       - name: Open or update the pull request
@@ -63,41 +60,16 @@ jobs:
         env:
           READY: ${{ steps.prepare.outputs.ready }}
         run: |
-          # A fork can have a branch of this name too.
-          pr=$(gh pr list --head release-next --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
-          if [ "$READY" = wait ]; then exit 0; fi
-          if [ "$READY" = false ]; then
-            if [ -n "$pr" ]; then gh pr close "$pr" --comment "Nothing is waiting for a release any more."; fi
-            exit 0
-          fi
-          # Up to date already. Only the checks may be missing, when they failed
-          # or were cut short last time.
-          if [ "$READY" = current ]; then
-            if [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/release-next/status" --jq .total_count)" = 0 ]; then
-              .github/scripts/check_branch.sh release-next ci.yml deny.yml
-            fi
-            exit 0
-          fi
-          # Leave it alone once someone else has committed to it.
-          if author=$(git log -1 --format=%an origin/release-next 2> /dev/null) && [ "$author" != "github-actions[bot]" ]; then
-            echo "::warning::$author has changed release-next, so it was not replaced."
-            exit 0
-          fi
           gh auth setup-git
-          git push --force origin release-next
-          if [ -n "$pr" ]; then
-            gh pr edit "$pr" --title "$(cat "$OUT/title")" --body-file "$OUT/body.md"
-          else
-            gh pr create --head release-next --base main --title "$(cat "$OUT/title")" --body-file "$OUT/body.md" --assignee "$GITHUB_REPOSITORY_OWNER"
-          fi
-          .github/scripts/check_branch.sh release-next ci.yml deny.yml
+          .github/scripts/release_pr.sh open
 
       # Merging is the owner's yes: the push starts cargo-deny, and after it
       # security-release.yml, which finds the new version on main.
-      - name: Ask the owner about a major version
+      - name: Ask the owner about a version that waits for a yes
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         env:
           MAJOR: ${{ steps.prepare.outputs.major }}
+          ASKS: ${{ steps.prepare.outputs.asks }}
           VERSION: ${{ steps.prepare.outputs.version }}
           CHECKS: ${{ steps.pr.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
