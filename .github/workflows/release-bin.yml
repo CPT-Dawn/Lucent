@@ -72,6 +72,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref || env.RELEASE_TAG }}
+          persist-credentials: false
 
       # Packaging scripts come from the workflow's own commit, so older tags
       # that predate them can still be (re)released.
@@ -80,6 +81,7 @@ jobs:
         with:
           path: .ci
           sparse-checkout: .github/scripts
+          persist-credentials: false
 
       - name: Check tag matches Cargo.toml
         run: |
@@ -292,6 +294,8 @@ jobs:
 
       - name: Checkout source repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Configure SSH for AUR
         env:
