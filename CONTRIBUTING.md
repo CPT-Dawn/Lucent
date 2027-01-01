@@ -67,7 +67,7 @@ A maintainer signs a `vX.Y.Z` tag and publishes a GitHub Release for it. [`relea
 [`security-release.yml`](.github/workflows/security-release.yml) releases a security fix without waiting for a maintainer. It runs after every audit of `main`, daily at least:
 
 1. It audits the last release, as shipped. Only RustSec vulnerabilities in crates the packages contain count, and `deny.toml` can ignore one with a reason.
-2. If `main` already has the fixed versions, it takes the last release, changes those crates in `Cargo.lock` to what `main` uses, and bumps the patch version. Nothing else that is unreleased on `main` goes in.
+2. If `main` already has the fixed versions, it takes the last release, changes those crates in `Cargo.lock` to what `main` uses, and bumps the patch version. Nothing else that is unreleased on `main` goes into the packages. The commit does take `main`'s workflow files: GitHub won't let a workflow push older ones.
 3. That exact commit has to pass the tests, and its packages have to install and start on a clean Arch system.
 4. Then it tags the commit, publishes it like any other release, merges the tag back into `main`, and opens an issue that says what shipped.
 
