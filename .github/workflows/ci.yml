@@ -13,6 +13,10 @@ on:
       ref:
         type: string
         required: true
+      lint:
+        description: Format and Clippy too, for a release of everything on main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,11 +52,11 @@ jobs:
 
       # Lints judge new code, not a release that passed them when it was written.
       - name: Format
-        if: ${{ !inputs.ref }}
+        if: ${{ !inputs.ref || inputs.lint }}
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        if: ${{ !inputs.ref }}
+        if: ${{ !inputs.ref || inputs.lint }}
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --features test-hooks -- -D warnings

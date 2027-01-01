@@ -1,18 +1,23 @@
-# Ships a security fix by itself: when the last release contains a crate with a
-# known vulnerability (RustSec) and main already has the fix, this releases the
-# next patch version to GitHub and the AUR. That version is the last release
-# plus the fixed crates, never anything else that is unreleased on main.
-# Everything else waits for a tag the maintainer signs (release-pr.yml).
+# Releases by itself, to GitHub and the AUR:
+# - a security fix, the day main has it: when the last release contains a crate
+#   with a known vulnerability (RustSec), the next patch version is the last
+#   release plus the fixed crates, never anything else that is unreleased;
+# - everything else on main, once the last release is a week old;
+# - main as it is, when the owner merges the release pull request (release-pr.yml).
+#   That is how a major version goes out: it never does without that merge.
 #
 # Before anything is published, the release commit passes the tests, and its
-# packages are installed and started on a clean Arch system. Afterwards an
-# issue says what shipped, or what went wrong.
+# packages are installed and started on a clean Arch system. An issue says when
+# a security fix shipped, or when a release needs the owner.
+#
+# A run that dies halfway is finished by the next one.
 #
 # Stop it:  gh workflow disable security-release.yml
 # Undo:     gh workflow run security-release.yml -f undo=v2.2.1
 #           ships that version again under a newer number, then pauses.
+# Now:      gh workflow run security-release.yml -f now=true
 # More in CONTRIBUTING.md, "Releases".
-name: Security release
+name: Automatic release
 
 on:
   # cargo-deny runs daily and on every push to main. By the time it ends, its
@@ -26,31 +31,42 @@ on:
       undo:
         description: "Ship this older release again as the newest version (example: v2.2.1)"
         default: ""
+      now:
+        description: "Release what is on main without waiting for the week to end"
+        type: boolean
+        default: false
       dry_run:
-        description: "Build, test and install the release, but publish nothing"
+        description: "Build, test and install the release, but publish nothing (works on any branch)"
         type: boolean
         default: false
 
 permissions:
   contents: read
 
-# One at a time, and never cut short halfway through publishing.
+# One at a time, whatever kind of release, and never cut short halfway through
+# publishing. Every run waits its turn: by default a newer one would replace it,
+# and an undo could get lost.
 concurrency:
   group: security-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   plan:
     name: Plan
     # A pull request's branch can be called main too.
-    if: github.ref == 'refs/heads/main' && github.event.workflow_run.event != 'pull_request'
+    if: (github.ref == 'refs/heads/main' || inputs.dry_run) && github.event.workflow_run.event != 'pull_request'
     runs-on: ubuntu-latest
     container: archlinux:latest
     timeout-minutes: 15
     permissions:
       contents: write # push the release commit to a branch of its own
+      pull-requests: read # who merged the release pull request
     outputs:
       action: ${{ steps.plan.outputs.action }}
+      kind: ${{ steps.plan.outputs.kind }}
+      finish: ${{ steps.plan.outputs.finish }}
+      base: ${{ steps.plan.outputs.base }}
       reason: ${{ steps.plan.outputs.reason }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -64,7 +80,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.ref }} # as it is now, not when the run was queued
           fetch-depth: 0
           persist-credentials: false
 
@@ -72,7 +88,9 @@ jobs:
       - name: Plan the release
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           UNDO: ${{ inputs.undo }}
+          NOW: ${{ inputs.now || false }}
           OUT: ${{ github.workspace }}/release-plan
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -82,14 +100,14 @@ jobs:
           .github/scripts/security_release.sh "$@" | tee -a "$GITHUB_OUTPUT"
           if [ -f "$OUT/notes.md" ]; then cat "$OUT/notes.md" >> "$GITHUB_STEP_SUMMARY"; fi
 
-      - name: Push the release commit
+      - name: Let the other jobs fetch the release commit
         if: steps.plan.outputs.action == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.plan.outputs.sha }}
         run: |
           gh auth setup-git
-          git push --force origin "$SHA:refs/heads/security-release"
+          .github/scripts/security_release.sh carry "$SHA"
 
       - if: steps.plan.outputs.action == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -107,8 +125,11 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.plan.outputs.sha }}
+      # A security fix goes out on a release that passed the lints of its day, and
+      # so did a release that is only being finished.
+      lint: ${{ needs.plan.outputs.kind == 'ordinary' && needs.plan.outputs.finish != 'true' }}
 
-  # The same builds as a signed release. It makes the tag itself, once the
+  # The same builds as a release made by hand. It makes the tag itself, once the
   # packages have been installed and started.
   release:
     name: Release
@@ -131,7 +152,7 @@ jobs:
     name: Bring the release back to main
     needs: [plan, release]
     # Also when only the AUR push failed: the tag exists by then.
-    if: ${{ !cancelled() && needs.plan.outputs.action == 'release' && !inputs.dry_run }}
+    if: ${{ !cancelled() && contains(fromJSON('["release", "merge-back"]'), needs.plan.outputs.action) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -140,32 +161,17 @@ jobs:
       actions: write # start the checks on the pull request
       statuses: write # and report them (check_branch.sh)
     env:
+      DRY_RUN: ${{ inputs.dry_run || false }}
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.ref }} # main, or the branch of a dry run
           fetch-depth: 0
 
       - name: Merge the tag into main through a pull request
-        run: |
-          if ! git rev-parse --quiet --verify "refs/tags/$TAG" > /dev/null; then
-            echo "$TAG was not released."
-            exit 0
-          fi
-          git switch --quiet --create release-back
-          .github/scripts/security_release.sh merge-back "$TAG"
-          git push --force origin release-back
-          if [ -z "$(gh pr list --head release-back --state open --json number --jq '.[].number')" ]; then
-            gh pr create --head release-back --base main \
-              --title "chore(release): bring $TAG back to main" \
-              --body "$TAG was released automatically from its own branch. This gives main its version number, changelog entry and tag. It merges itself once the checks pass."
-          fi
-          .github/scripts/check_branch.sh release-back ci.yml deny.yml
-          # A merge commit, not a squash: the tag has to become part of main.
-          gh pr merge release-back --auto --merge
-          git push origin --delete security-release
+        run: .github/scripts/bring_back.sh "$TAG"
 
   report:
     name: Tell the maintainer
@@ -176,54 +182,24 @@ jobs:
     permissions:
       contents: read
       issues: write
+      pull-requests: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Open, update or close the issue
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UNDO: ${{ inputs.undo }}
           PLAN: ${{ needs.plan.result }}
           ACTION: ${{ needs.plan.outputs.action }}
+          KIND: ${{ needs.plan.outputs.kind }}
           REASON: ${{ needs.plan.outputs.reason }}
+          BASE: ${{ needs.plan.outputs.base }}
           VERSION: ${{ needs.plan.outputs.version }}
           TAG: ${{ needs.plan.outputs.tag }}
           RELEASE: ${{ needs.release.result }}
           MERGE_BACK: ${{ needs.merge-back.result }}
-          STUCK: A security release needs you
-        run: |
-          stuck=$(gh issue list --state open --limit 200 --json number,title --jq '[.[] | select(.title == env.STUCK)][0].number // empty')
-          problem() {
-            if [ -n "$stuck" ]; then
-              gh issue edit "$stuck" --body "$1"
-            else
-              gh issue create --title "$STUCK" --body "$1" --assignee "$OWNER"
-            fi
-          }
-
-          if [ "$PLAN" != success ]; then
-            problem "The check for a security release [failed]($RUN_URL). Nothing was released. It tries again tomorrow, and this closes itself once it works."
-          elif [ "$ACTION" = hold ]; then
-            problem "The last release has a known vulnerability, but it wasn't replaced automatically: $REASON See [the run]($RUN_URL)."
-          elif [ "$ACTION" = release ] && [ "$RELEASE" != success ]; then
-            if gh release view "$TAG" > /dev/null 2>&1; then
-              problem "$TAG is on GitHub, but part of the AUR update [failed]($RUN_URL). Use *Re-run failed jobs* there; it picks up where it stopped."
-            else
-              problem "The security release $TAG [failed its checks]($RUN_URL), so nothing was published and the AUR still has the last release. It tries again tomorrow."
-            fi
-          elif [ "$ACTION" = release ]; then
-            body=$(gh release view "$TAG" --json body --jq .body)
-            if [ "$MERGE_BACK" != success ]; then
-              body="$body
-
-          **Still open:** bringing the version and changelog back to main [failed]($RUN_URL). Re-run that job before you release again."
-            fi
-            gh issue create --title "Lucent $VERSION was released automatically" --assignee "$OWNER" --body "$body
-
-          [$TAG on GitHub](https://github.com/$GH_REPO/releases/tag/$TAG). The AUR has it too. Nothing is needed from you; close this when you have read it.
-
-          If it turns out to be bad, \`gh workflow run security-release.yml -f undo=OLDER_TAG\` ships the older one again and pauses automatic releases. \`gh workflow disable security-release.yml\` stops them."
-            if [ -n "$stuck" ]; then gh issue close "$stuck" --comment "$TAG has the fix."; fi
-          elif [ -n "$stuck" ]; then
-            gh issue close "$stuck" --comment "Settled: $REASON."
-          fi
+        run: .github/scripts/release_issues.sh report

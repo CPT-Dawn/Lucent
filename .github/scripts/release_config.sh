@@ -5,6 +5,8 @@
 APP=Lucent
 SHIPPED_CRATE=Cargo.toml
 BUILD_WORKFLOW=release-bin.yml
+# The AUR packages a release updates. lucent-git follows main by itself.
+AUR_PACKAGES=(lucent lucent-bin)
 VERSIONED_DOCS=()
 # Changes to these never reach a package.
 UNSHIPPED=(.github .githooks docs assets bench tests '*.md' deny.toml)
@@ -28,7 +30,7 @@ automatic_section() { # VERSION FIXES
   awk -F'\t' '{ printf "- %s moves to %s (%s: %s).\n", $3, $5, $1, $2 }' "$2"
 }
 
-# The section of a prepared release: what Unreleased says, else the updates.
+# The section of an ordinary release: what Unreleased says, else the updates.
 prepared_section() { # VERSION UNRELEASED UPDATES
   echo "## [$1] - $(date -u +%F)"
   echo
@@ -47,11 +49,7 @@ link_changelog() { # FILE NEW PREVIOUS
   sed -i "s|^\[$3\]: .*|[$2]: https://github.com/CPT-Dawn/Lucent/releases/tag/v$2\n&|" "$1"
 }
 
-# Publishing the GitHub release, not the tag, starts the builds here.
-sign_steps() { # VERSION
-  echo "git fetch origin"
-  echo "git tag -s v$1 -m \"Lucent $1\" origin/main"
-  echo "git push origin v$1"
-  echo "git show v$1:CHANGELOG.md | sed -n '/^## \[$1\]/,/^## \[/{//!p}' |"
-  echo "  gh release create v$1 --verify-tag --title \"Lucent $1\" --notes-file -"
-}
+# What makes a release a major one besides a breaking commit: returns 0 for yes
+# and 1 for no, and anything else stops the release. BASE is the last release,
+# HEAD is main. Lucent has no such rule.
+also_major() { false; } # BASE

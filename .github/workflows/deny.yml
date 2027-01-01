@@ -115,7 +115,7 @@ jobs:
           git apply --index "$RUNNER_TEMP/advisory-fix.patch"
           git commit -m "fix(deps): patch what the daily audit found"
           git push --force origin advisory-fix
-          if [ -z "$(gh pr list --head advisory-fix --state open --json number --jq '.[].number')" ]; then
+          if [ -z "$(gh pr list --head advisory-fix --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')" ]; then
             gh pr create --head advisory-fix --base main \
               --title "fix(deps): patch what the daily audit found" \
               --body "\`cargo update\` for the advisories in $RUN_URL. It merges itself once the checks pass."

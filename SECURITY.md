@@ -14,10 +14,14 @@ You can expect a first reply within 7 days. Once a fix is out, you're welcome to
 
 ## Checking a release
 
-A maintainer's release has a signed tag (`git verify-tag`). A security fix to a dependency can be released automatically: its notes and its tag say so, the tag isn't signed, and it changes nothing in the packages but the fixed crates. Both kinds come from the same workflow, and its attestation tells them apart by the ref it ran on:
+GitHub Actions makes the releases, and no maintainer signs them. What proves that a tarball is ours is GitHub's build attestation: it records the repository, the workflow and the branch that built the file. Check it with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
 gh attestation verify FILE --repo CPT-Dawn/Lucent \
   --signer-workflow CPT-Dawn/Lucent/.github/workflows/release-bin.yml \
-  --source-ref refs/tags/vX.Y.Z        # signed release; refs/heads/main for an automatic one
+  --source-ref refs/heads/main
 ```
+
+The attestation covers the tarballs on the release page, which `lucent-bin` installs. The AUR package `lucent` builds from GitHub's source archive of the tag, and its PKGBUILD pins that archive's checksum.
+
+Versions 2.0.0 to 2.2.1, and any release a maintainer makes by hand, have a signed tag (`git verify-tag vX.Y.Z`). To check the tarballs of 2.2.1 or of a release made by hand, use `--source-ref refs/tags/vX.Y.Z`. Older tarballs have no attestation. An automatic release's tag isn't signed, and its message and release notes say so.

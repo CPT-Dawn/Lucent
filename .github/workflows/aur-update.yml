@@ -116,7 +116,7 @@ jobs:
         shell: bash
         working-directory: aur-repo
         env:
-          HOW: ${{ inputs.automatic && ' (automatic security release)' || '' }}
+          HOW: ${{ inputs.automatic && ' (automatic release)' || '' }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -132,5 +132,6 @@ jobs:
           pkgver=${pkgver// /}
 
           pkgrel=$(awk -F= '/^pkgrel=/{print $2}' PKGBUILD)
+          ../.github/scripts/security_release.sh may-replace . "$pkgver"
           git commit -m "lucent: update to ${pkgver}-${pkgrel}${HOW}"
           git push origin master
