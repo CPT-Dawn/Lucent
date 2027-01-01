@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests security_release.sh, release_pr.sh and release_issues.sh on a scratch
+# Tests security_release.sh, release_pr.sh, bring_back.sh and release_issues.sh on a scratch
 # project: what gets released, what doesn't, what main looks like afterwards, and
 # what the owner is told. Needs cargo, jq
 # and crates.io. The advisories are made up (a stand-in cargo-deny).
@@ -25,34 +25,60 @@ refute() { # DESCRIPTION COMMAND...
   if "$@" > /dev/null 2>&1; then echo "FAIL: $what"; failures=$((failures + 1)); else echo "ok:   $what"; fi
 }
 
-# Stands in for GitHub: who merged the pull request of commit $MERGED_COMMIT.
+# Stands in for GitHub. Everything tagged is published, unless ON_GITHUB says
+# what is. Who merged the pull request of commit MERGED_COMMIT is in MERGED_*.
+# ISSUE is open, opened by ISSUE_BY. What would be written goes to WROTE.
 mkdir "$work/bin"
 cat > "$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
-case "$2" in
-  */commits/"${MERGED_COMMIT:-none}"/pulls) json='[{"number": 7, "merged_at": "now", "head": {"ref": "'${MERGED_BRANCH:-release-next}'", "repo": {"full_name": "'${MERGED_FROM:-owner/scratch}'"}}, "base": {"repo": {"full_name": "owner/scratch"}}}]' ;;
-  */commits/*/pulls) json='[]' ;;
-  */pulls/7) json='{"merged_by": {"login": "'${MERGED_BY:-owner}'"}}' ;;
+filter() { jq -r "${args[-1]}"; }
+args=("$@")
+case "$1 $2" in
+  "release list") if [ "${ON_GITHUB-all}" = all ]; then git tag; else echo "$ON_GITHUB"; fi | jq -R '{tagName: .}' | jq -s . | filter ;;
+  "release view") echo "The notes." ;;
+  "issue list") jq -n --arg title "${ISSUE:-}" --arg by "${ISSUE_BY:-app/github-actions}" '[{number: 5, title: $title, author: {login: $by}}]' | filter ;;
+  "pr list") echo '[{"number": 8, "url": "theirs", "isCrossRepository": true}, {"number": 9, "url": "ours", "isCrossRepository": false}]' | filter ;;
+  "pr merge") echo "$*" >> "$WROTE"; [ "${STAYS_OPEN:-}" ] || git push --quiet origin release-back:main ;;
+  "pr view") jq -n --arg state "$([ "${STAYS_OPEN:-}" ] && echo OPEN || echo MERGED)" '{state: $state}' | filter ;;
+  api\ */git/matching-refs/*) git for-each-ref --format='{"ref": "%(refname)"}' "refs/tags/${2##*/}*" | jq -s . | filter ;;
+  api\ */commits/"${MERGED_COMMIT:-none}"/pulls) jq -n --arg ref "${MERGED_BRANCH:-release-next}" --arg from "${MERGED_FROM:-owner/scratch}" --argjson at "${MERGED_AT:-1}" \
+    '[{number: 7, merged_at: $at, head: {ref: $ref, repo: {full_name: $from}}, base: {repo: {full_name: "owner/scratch"}}}]' | filter ;;
+  api\ */commits/*/pulls) echo '[]' | filter ;;
+  api\ */pulls/7) jq -n --arg by "${MERGED_BY:-owner}" '{merged_by: {login: $by}}' | filter ;;
+  "issue "* | "workflow run") echo "$*" >> "$WROTE" ;;
   *) echo "unexpected: gh $*" >&2; exit 1 ;;
 esac
-jq -r "$4" <<< "$json"
 STUB
+# Stands in for the AUR: both packages have the newest tag, unless ON_AUR says
+# what scratch-bin has.
+cat > "$work/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+newest=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+jq -n --arg all "${newest#v}-1" --arg bin "${ON_AUR-${newest#v}-1}" --arg type "${AUR_SAYS:-multiinfo}" \
+  '{type: $type, results: [{Name: "scratch", Version: $all}, ({Name: "scratch-bin", Version: $bin} | select($bin != ""))]}'
+STUB
+chmod +x "$work/bin/curl"
+export WROTE="$work/wrote"
 chmod +x "$work/bin/gh"
 export GITHUB_REPOSITORY=owner/scratch
 
-# Flags every itoa up to 1.0.$BAD_PATCH in the lockfile next to the manifest.
+# Flags every BAD_CRATE (itoa) up to patch version BAD_PATCH in the lockfile next
+# to the manifest, and as another advisory those from BAD_FROM on.
 cat > "$work/bin/cargo-deny" <<'STUB'
 #!/usr/bin/env bash
 args=$*
 while [ $# -gt 0 ]; do [ "$1" = --manifest-path ] && manifest=$2; shift; done
 case " $args " in *" bans "*) exit "${BAD_LICENSE:-0}" ;; esac
 [ "${BREAK_AUDIT:-}" ] && { echo '{"type":"log"}' >&2; exit 1; }
-found=$(awk -F'"' '/^name = /{n=$2} /^version = /&&n=="itoa"{print $2}' "$(dirname "$manifest")/Cargo.lock")
+crate=${BAD_CRATE:-itoa}
+found=$(awk -F'"' -v crate="$crate" '/^name = /{n=$2} /^version = /&&n==crate{print $2}' "$(dirname "$manifest")/Cargo.lock")
 status=0
-if [ "${found##*.}" -le "${BAD_PATCH:-0}" ]; then
+flag() { # ID
   status=1
-  echo "{\"type\":\"diagnostic\",\"fields\":{\"code\":\"vulnerability\",\"graphs\":[{\"Krate\":{\"name\":\"itoa\",\"version\":\"$found\"}}],\"advisory\":{\"id\":\"RUSTSEC-0000-0001\",\"title\":\"Bad \`digits\`\"}}}" >&2
-fi
+  echo "{\"type\":\"diagnostic\",\"fields\":{\"code\":\"vulnerability\",\"graphs\":[{\"Krate\":{\"name\":\"$crate\",\"version\":\"$found\"}}],\"advisory\":{\"id\":\"$1\",\"title\":\"Bad \`digits\`\"}}}" >&2
+}
+if [ -n "$found" ] && [ "${found##*.}" -le "${BAD_PATCH:-0}" ]; then flag RUSTSEC-0000-0001; fi
+if [ -n "$found" ] && [ "${found##*.}" -ge "${BAD_FROM:-999}" ]; then flag RUSTSEC-0000-0002; fi
 echo '{"type":"summary","fields":{}}' >&2
 exit $status
 STUB
@@ -75,16 +101,20 @@ project() {
   echo /target > .gitignore
   touch deny.toml
   echo old | tee .github/workflows/ci.yml > .github/workflows/gone.yml
-  cp "$scripts"/{release_lib,security_release,release_pr,release_issues}.sh .github/scripts/
+  cp "$scripts"/{release_lib,security_release,release_pr,release_issues,bring_back}.sh .github/scripts/
+  # shellcheck disable=SC2016 # for the script to expand
+  printf '#!/bin/sh\nexit "${CHECKS_FAIL:-0}"\n' > .github/scripts/check_branch.sh
+  chmod +x .github/scripts/check_branch.sh
   cat > .github/scripts/release_config.sh <<'CONFIG'
 APP=Scratch SHIPPED_CRATE=Cargo.toml BUILD_WORKFLOW=release.yml KEEP_UNRELEASED=no
+AUR_PACKAGES=(scratch scratch-bin)
 VERSIONED_DOCS=(README.md docs/newer.md)
 UNSHIPPED=(.github '*.md')
 release_subject() { echo "chore(release): v$1"; }
 automatic_section() { printf '## [%s] - now\n\n- Automatic.\n' "$1"; }
 prepared_section() { printf '## [%s] - now\n\n' "$1"; cat "$2" "$3"; }
 link_changelog() { :; }
-also_major() { ! git diff --quiet "$1" HEAD -- protocol; }
+also_major() { [ ! -f broken ] || return 2; ! git diff --quiet "$1" HEAD -- protocol; }
 CONFIG
   cargo generate-lockfile --quiet
   cargo update --quiet -p itoa --precise 1.0.5
@@ -108,6 +138,8 @@ run() { # SCRIPT ARGS...: writes what the script printed to $work/out
 }
 value() { sed -n "s/^$1=//p" "$work/out"; }
 says() { [ "$(value "$1")" = "$2" ]; }
+wrote() { grep -q -- "$1" "$WROTE"; }
+because() { grep -q -- "^reason=.*$1" "$work/out"; }
 itoa_in() { [ "$(git show "$1:Cargo.lock" | awk -F'"' '/^name = /{n=$2} /^version = /&&n=="itoa"{print $2}')" = "$2" ]; }
 
 project
@@ -291,7 +323,14 @@ for message in "feat!: new config" "fix(api)!: new config" "feat: new config
 
 BREAKING CHANGE: the old one is gone" "feat: new config (#3)
 
-* feat(config)!: drop the old one"; do
+* feat(config)!: drop the old one" "feat!:new config" "feat (api)!: new config" "fix: next line
+
+BREAKING CHANGE:
+the old one is gone" "fix: a bullet
+
+* BREAKING CHANGE: the old one is gone" "fix: several
+
+BREAKING CHANGES: the old ones are gone"; do
   project
   git commit --quiet --allow-empty -m "$message"
   run security_release.sh plan
@@ -301,6 +340,14 @@ NOW=true run security_release.sh plan
 check "not even when asked for now" says action none
 BAD_PATCH=7 run security_release.sh plan
 check "and a security fix doesn't wait for it" says tag v1.0.1
+
+project
+git commit --quiet --allow-empty -m "fix: no breaking change, they said"
+run security_release.sh plan
+check "a commit that only mentions one doesn't" says tag v1.1.0
+touch broken
+refute "a project rule that fails is an error, not a no" env OUT="$work/plan" .github/scripts/security_release.sh plan
+rm broken
 
 project
 echo 2 > protocol
@@ -325,6 +372,10 @@ MERGED_COMMIT=$merged MERGED_BY=someone run security_release.sh plan
 check "also when somebody else merged it" says action hold
 MERGED_COMMIT=$merged MERGED_FROM=fork/scratch run security_release.sh plan
 check "or when it came from a fork's release-next" says action hold
+MERGED_COMMIT=$merged MERGED_BRANCH=feature run security_release.sh plan
+check "or from any other branch" says action hold
+MERGED_COMMIT=$merged MERGED_AT=null run security_release.sh plan
+check "or wasn't merged" says action hold
 MERGED_COMMIT=$merged run security_release.sh plan
 check "the owner's merge releases it" says tag v2.0.0
 check "main's own commit" says sha "$merged"
@@ -355,9 +406,13 @@ run security_release.sh plan
 check "a breaking change doesn't slip into a minor version" says action hold
 
 project
+git switch --quiet --detach v1.0.0
+git commit --quiet --allow-empty -m "chore(release): v1.0.1"
 git tag -a v1.0.1 -m "Scratch" -m "Released automatically by GitHub Actions." -m "Undoes: v1.0.0"
+git switch --quiet main
 run security_release.sh plan
-check "a release that isn't on main yet holds the next" says action hold
+check "a release that isn't on main yet is brought back first" says action merge-back
+check "under its own tag" says tag v1.0.1
 
 project
 run security_release.sh plan
@@ -376,25 +431,247 @@ git commit --quiet -m "chore(release): (#7)"
 run security_release.sh plan
 check "until the release pull request is merged" says kind ordinary
 
-# The issues for the owner. $ISSUE is open, $ISSUE_BY opened it, and the release
-# is on GitHub when $PUBLISHED. What gets written goes to $work/wrote.
-cat > "$work/bin/gh" <<'STUB'
-#!/usr/bin/env bash
-case "$1 $2" in
-  "issue list") jq -n --arg title "${ISSUE:-}" --arg by "${ISSUE_BY:-app/github-actions}" '[{number: 5, title: $title, author: {login: $by}}]' | jq -r "${*: -1}" ;;
-  "pr list") echo '[{"url": "theirs", "isCrossRepository": true}, {"url": "ours", "isCrossRepository": false}]' | jq -r "${*: -1}" ;;
-  "release view") [ "${PUBLISHED:-}" ] && echo "The notes." ;;
-  *) printf '%s\n' "$*" >> "$WROTE" ;;
-esac
-STUB
-export WROTE="$work/wrote"
+# A run that died halfway.
+RELEASED=""
+project
+run release_pr.sh
+git switch --quiet main
+run security_release.sh plan
+NOW=true run security_release.sh plan
+sha=$(value sha)
+git tag -a v1.1.0 -F "$work/plan/tag.txt" "$sha"
+ON_GITHUB=v1.0.0 ON_AUR=1.0.0-1 run security_release.sh plan
+check "a release that died after its tag goes through again" says action release
+check "under the same tag" says tag v1.1.0
+check "from the same commit" says sha "$sha"
+check "with its notes" grep -q 'itoa 1.0.10' "$work/plan/notes.md"
+check "as what it is" says finish true
+ON_AUR=1.0.0-1 run security_release.sh plan
+check "also when only an AUR package is missing" because 'never reached the AUR package scratch-bin$'
+ON_AUR='' run security_release.sh plan
+check "or was never published" because 'never reached the AUR package scratch-bin$'
+ON_AUR=1:1.2.0-3 run security_release.sh plan
+check "a newer AUR package is fine" says action merge-back
+refute "an AUR that doesn't answer is an error" env AUR_SAYS=error OUT="$work/plan" .github/scripts/security_release.sh plan
+run release_pr.sh
+check "meanwhile the release pull request stays as it is" says ready wait
+check "and so does the question about a major version" says major unknown
+run security_release.sh merge-back v1.1.0
+run security_release.sh plan
+check "once it is everywhere, nothing is left" says action none
+ON_GITHUB=v1.0.0 BAD_PATCH=12 run security_release.sh plan
+check "a vulnerability without a fix doesn't keep it from being finished" says finish true
+
+project
+ON_AUR=0.9.0-1 run security_release.sh plan
+check "a release tagged by hand isn't finished by itself" because 'was tagged by hand'
+ON_AUR=0.9.0-1 BAD_PATCH=7 run security_release.sh plan
+check "and doesn't keep a security fix back" says tag v1.0.1
+
+# main has a version that can't be released. A security fix doesn't wait for it.
+project
+sed -i '0,/^version = "1.0.0"/s//version = "1.1.0-rc.1"/' Cargo.toml
+cargo update --quiet --workspace
+git commit --quiet -am "chore: try 1.1.0"
+run security_release.sh plan
+check "a pre-release on main isn't released" because "isn't a plain version"
+BAD_PATCH=7 run security_release.sh plan
+check "a security fix goes out all the same" says tag v1.0.1
+BAD_PATCH=12 run security_release.sh plan
+check "a hold names the vulnerability" because 'known vulnerability (RUSTSEC-0000-0001 in itoa 1.0.5)'
+
+project
+run release_pr.sh
+git switch --quiet main
+git merge --quiet --squash release-next > /dev/null
+git commit --quiet -m "chore(release): v1.1.0 (#7)"
+BAD_FROM=10 run security_release.sh plan
+check "a merged version with a new vulnerability is held" because "main has a vulnerability that v1.0.0 doesn't: itoa RUSTSEC-0000-0002"
+BAD_LICENSE=1 run security_release.sh plan
+check "so is one with a license cargo-deny refuses" because 'cargo-deny refuses'
+BAD_PATCH=7 run security_release.sh plan
+check "the security fix goes before a merged version" says tag v1.0.1
+git tag -a v1.0.1 -F "$work/plan/tag.txt" "$(value sha)"
+run security_release.sh merge-back v1.0.1
+check "which keeps its number" grep -q '^version = "1.1.0"' Cargo.toml
+check "and its place in the changelog" test "$(grep '^## ' CHANGELOG.md | paste -sd' ')" = "## [1.1.0] - now ## [1.0.1] - now ## [1.0.0] - 2026-01-01"
+run security_release.sh plan
+check "and is next" says tag v1.1.0
+
+# The same, when both would be 1.0.1.
+project
+git reset --quiet --hard v1.0.0
+cargo update --quiet -p itoa --precise 1.0.10
+git commit --quiet -am "fix(deps): update itoa"
+run release_pr.sh
+git switch --quiet main
+git merge --quiet --squash release-next > /dev/null
+git commit --quiet -m "chore(release): v1.0.1 (#7)"
+BAD_PATCH=7 run security_release.sh plan
+git tag -a v1.0.1 -F "$work/plan/tag.txt" "$(value sha)"
+run security_release.sh merge-back v1.0.1
+check "a security release takes the number of a merged one" test "$(sed -n '/^## \[1.0.1\]/,/^## \[1.0.0\]/p' CHANGELOG.md | paste -sd'|')" = "## [1.0.1] - now||- Automatic.||## [1.0.0] - 2026-01-01"
+check "whose changes are unreleased again" grep -q '^## Unreleased' CHANGELOG.md
+
+# An undo, with a version on main that was merged before it.
+project
+NOW=true run security_release.sh plan
+git tag -a v1.1.0 -F "$work/plan/tag.txt" "$(value sha)"
+run security_release.sh merge-back v1.1.0
+echo '// more' >> src/feature.rs
+git commit --quiet -am "feat: more"
+run release_pr.sh
+git switch --quiet main
+git merge --quiet --squash release-next > /dev/null
+git commit --quiet -m "chore(release): v1.2.0 (#7)"
+merged=$(git rev-parse HEAD)
+run security_release.sh undo v1.0.0
+git tag -a v1.1.1 -F "$work/plan/tag.txt" "$(value sha)"
+git merge --quiet --strategy ours -m "bring it back by hand" v1.1.1
+run security_release.sh plan
+check "an undo also pauses a version merged before it" because 'undid a release after main got the version 1.2.0'
+git reset --quiet --hard "$merged"
+run security_release.sh merge-back v1.1.1
+check "main gives that version up" grep -q '^version = "1.1.1"' Cargo.toml
+run security_release.sh plan
+check "and stays paused" because 'undid a release, so automatic releases are paused'
+run release_pr.sh
+check "the release pull request offers it again" says version 1.2.0
+git switch --quiet main
+git merge --quiet --squash release-next > /dev/null
+git commit --quiet -m "chore(release): v1.2.0 (#10)"
+run security_release.sh plan
+check "and merging that one releases it" says tag v1.2.0
+
+# A release that never came back to main comes with the next one.
+project
+NOW=true run security_release.sh plan
+git tag -a v1.1.0 -F "$work/plan/tag.txt" "$(value sha)"
+git switch --quiet --detach v1.1.0
+echo >> README.md
+git commit --quiet -am "chore: next"
+sed -i 's/^## \[1.1.0\]/## [1.1.1] - now\n\n- Next.\n\n&/' CHANGELOG.md
+git commit --quiet -am "chore(release): v1.1.1"
+git tag -a v1.1.1 -m "Released automatically"
+git switch --quiet main
+run security_release.sh merge-back v1.1.1
+check "main's changelog gets every release it lacks, in order" test "$(grep '^## ' CHANGELOG.md | paste -sd' ')" = "## [1.1.1] - now ## [1.1.0] - now ## [1.0.0] - 2026-01-01"
+
+# What is in an ordinary release, and what keeps it back.
+RELEASED="$(date -u -d '8 days ago' +%FT%TZ)"
+project
+BAD_FROM=10 run security_release.sh plan
+check "a vulnerability the last release doesn't have is held" because "main has a vulnerability that v1.0.0 doesn't: itoa RUSTSEC-0000-0002"
+BAD_PATCH=7 BAD_FROM=10 run security_release.sh plan
+check "also after trying main's version in the last release" because "main has a vulnerability that v1.0.0 doesn't: itoa RUSTSEC-0000-0002"
+for n in 1 2 3; do git tag -a "v0.0.$n" -m "Scratch" -m "Released automatically by GitHub Actions."; done
+run security_release.sh plan
+check "the weekly cap counts for ordinary releases" because 'already 3 or more automatic releases'
+
+project
+sed -i 's/^itoa = "1"/itoa = "0.4"/' Cargo.toml
+cargo update --quiet
+git commit --quiet -am "fix(deps): another itoa"
+BAD_PATCH=12 run security_release.sh plan
+check "main isn't released for a fix it doesn't have" because 'main still has itoa 0.4'
+
+# The fix brings a crate along that main doesn't have.
+RELEASED=""
+project
+git reset --quiet --hard v1.0.0
+git tag -d v1.0.0 > /dev/null
+sed -i 's/^itoa = .*/tokio = { version = "1", features = ["macros"] }/' Cargo.toml
+cargo update --quiet
+cargo update --quiet -p tokio --precise 1.35.1
+git commit --quiet -am "feat: tokio"
+git tag -a v1.0.0 -m "Scratch 1.0.0"
+sed -i 's/^tokio = .*/tokio = "1"/' Cargo.toml
+cargo update --quiet -p tokio --precise 1.38.2
+git commit --quiet -am "fix: fewer features"
+BAD_CRATE=tokio BAD_PATCH=1 run security_release.sh plan
+check "a fix that brings a version main never tested isn't released alone" says kind ordinary
+
+# Which lockfile changes ship, and which are named.
+RELEASED="$(date -u -d '8 days ago' +%FT%TZ)"
+project
+git reset --quiet --hard v1.0.0
+git tag -d v1.0.0 > /dev/null
+sed -i "s/^\[dependencies\]$/[target.'cfg(target_arch = \"aarch64\")'.dependencies]/" Cargo.toml
+git commit --quiet -am "feat: itoa on aarch64"
+GIT_COMMITTER_DATE=$RELEASED git tag -a v1.0.0 -m "Scratch 1.0.0"
+cargo update --quiet -p itoa --precise 1.0.10
+git commit --quiet -am "fix(deps): update itoa"
+run security_release.sh plan
+check "an update that only aarch64 gets is released" says tag v1.0.1
+check "a crate the project names is in the changelog" test "$(cat "$work/plan/updates")" = "itoa 1.0.10"
+
+project
+git reset --quiet --hard v1.0.0
+git tag -d v1.0.0 > /dev/null
+sed -i 's/^itoa = .*/serde_json = "=1.0.140"/' Cargo.toml
+cargo update --quiet
+cargo update --quiet -p itoa --precise 1.0.5
+git commit --quiet -am "feat: json"
+GIT_COMMITTER_DATE=$RELEASED git tag -a v1.0.0 -m "Scratch 1.0.0"
+cargo update --quiet -p itoa --precise 1.0.10
+git commit --quiet -am "fix(deps): update itoa"
+run security_release.sh plan
+check "a crate only its dependencies name isn't" test "$(cat "$work/plan/updates")" = "indirect ones only"
+
+# The end of a run: back to main through a pull request.
+project
+git init --quiet --bare "$work/origin.git"
+git remote add origin "$work/origin.git"
+run security_release.sh plan
+sha=$(value sha)
+git push --quiet origin main "$sha:refs/heads/security-release"
+# shellcheck disable=SC2120 # check and refute pass them
+ends() { # VAR=VALUE...
+  : > "$WROTE"
+  git switch --quiet main
+  git fetch --quiet origin
+  git reset --quiet --hard origin/main
+  env PAUSE=0 "$@" .github/scripts/bring_back.sh v1.1.0 > /dev/null 2>&1
+}
+on_origin() { [ -n "$(git ls-remote --heads origin "refs/heads/$1")" ]; }
+check "a run that failed its checks has nothing to bring back" ends DRY_RUN=false
+check "and leaves the commit for a re-run" on_origin security-release
+git tag -a v1.1.0 -F "$work/plan/tag.txt" "$sha"
+refute "checks that fail stop it" ends CHECKS_FAIL=1
+refute "a pull request that doesn't merge is an error" ends STAYS_OPEN=1
+check "trying again works" ends
+check "main has the release" git merge-base --is-ancestor v1.1.0 origin/main
+check "through our own pull request" wrote '^pr merge 9 .*--auto --merge'
+check "the release's branch is gone" test -z "$(git ls-remote --heads origin refs/heads/security-release)"
+check "and the release pull request is looked at again" wrote '^workflow run release-pr.yml'
+refute "but no other release is started" wrote '^workflow run security-release.yml'
+check "a re-run without the branch works too" ends
+check "a dry run without it as well" ends DRY_RUN=true
+sed -i '0,/^version = "1.1.0"/s//version = "1.2.0"/' Cargo.toml
+git commit --quiet -am "chore(release): v1.2.0 (#7)"
+git push --quiet origin HEAD:main
+ends DRY_RUN=false
+check "a version merged meanwhile is released next" wrote '^workflow run security-release.yml'
+
+# An old run may not replace a newer AUR package.
+aur="$work/aur"
+git init --quiet "$aur"
+check "an AUR package without a commit can be published" .github/scripts/security_release.sh may-replace "$aur" 1.1.0
+echo 'pkgver=1.1.0' > "$aur/PKGBUILD"
+git -C "$aur" add PKGBUILD
+git -C "$aur" commit --quiet -m "1.1.0"
+check "the same version can" .github/scripts/security_release.sh may-replace "$aur" 1.1.0
+check "a newer one can" .github/scripts/security_release.sh may-replace "$aur" 1.10.0
+refute "an older one can't" .github/scripts/security_release.sh may-replace "$aur" 1.0.9
+
+# The issues for the owner.
+project
 tells() { # VAR=VALUE... COMMAND
   : > "$WROTE"
   env "${@:1:$#-1}" RUN_URL=run .github/scripts/release_issues.sh "${*: -1}"
 }
-wrote() { grep -q -- "$1" "$WROTE"; }
 stuck="A release needs you"
-ready=(PLAN=success ACTION=release KIND=ordinary VERSION=1.1.0 TAG=v1.1.0)
+ready=(PLAN=success ACTION=release KIND=ordinary BASE=v1.0.0 VERSION=1.1.0 TAG=v1.1.0)
 
 tells "${ready[@]}" RELEASE=skipped MERGE_BACK=success report
 check "a release that fails its checks asks for the owner" wrote "^issue create --title $stuck .*nothing was published.* --assignee owner"
@@ -402,25 +679,40 @@ tells "${ready[@]}" RELEASE=failure MERGE_BACK=success ISSUE="$stuck" report
 check "in the same issue the next day" wrote '^issue edit 5 .*nothing was published'
 tells "${ready[@]}" RELEASE=failure MERGE_BACK=success ISSUE="$stuck" ISSUE_BY=someone report
 check "not in one somebody else opened" wrote '^issue create'
-tells "${ready[@]}" RELEASE=failure PUBLISHED=1 MERGE_BACK=success report
-check "a failed AUR push says what to re-run" wrote 'Re-run failed jobs'
-tells "${ready[@]}" RELEASE=success PUBLISHED=1 MERGE_BACK=success report
+git tag -a v1.1.0 -m "Released automatically"
+tells "${ready[@]}" RELEASE=failure ON_GITHUB=v1.0.0 ON_AUR=1.0.0-1 MERGE_BACK=success report
+refute "a tag without its GitHub release isn't called unpublished" wrote 'nothing was published'
+check "but stopped halfway, and where" wrote 'stopped halfway.*never reached the AUR package scratch-bin, the GitHub release'
+tells "${ready[@]}" RELEASE=failure ON_AUR=1.0.0-1 MERGE_BACK=success report
+check "a failed AUR push says what is missing" wrote 'never reached the AUR package scratch-bin\.'
+tells "${ready[@]}" RELEASE=success MERGE_BACK=success report
 check "an ordinary release that went well opens no issue" test ! -s "$WROTE"
-tells "${ready[@]}" RELEASE=success PUBLISHED=1 MERGE_BACK=success ISSUE="$stuck" report
+tells "${ready[@]}" RELEASE=success MERGE_BACK=success ISSUE="$stuck" report
 check "and closes the one that was open" wrote '^issue close 5'
-tells "${ready[@]}" RELEASE=success PUBLISHED=1 MERGE_BACK=failure report
+tells "${ready[@]}" RELEASE=success MERGE_BACK=failure report
 check "a release that isn't back on main asks for the owner" wrote "^issue create --title $stuck "
-tells "${ready[@]}" KIND=security RELEASE=success PUBLISHED=1 MERGE_BACK=success report
+tells "${ready[@]}" ACTION=merge-back RELEASE=skipped MERGE_BACK=success ISSUE="$stuck" report
+check "until a later run brings it back" wrote '^issue close 5'
+tells "${ready[@]}" KIND=security RELEASE=success MERGE_BACK=success report
 check "a security release says so" wrote '^issue create --title Scratch 1.1.0 was released automatically'
-tells PLAN=failure ACTION= report
+tells PLAN=failure ACTION= BASE= report
 check "a broken check asks for the owner" wrote "^issue create --title $stuck "
 tells PLAN=success ACTION=hold REASON="Because." report
 check "a held release says why, and links our own pull request" wrote 'Because. The release pull request is ours\.'
-tells PLAN=success ACTION=none REASON="nothing" ISSUE="$stuck" report
+tells PLAN=success ACTION=none BASE=v1.1.0 REASON="nothing" ISSUE="$stuck" report
 check "nothing to release closes the issue" wrote '^issue close 5'
-tells MAJOR=true VERSION=2.0.0 ask
+tells PLAN=success ACTION=none BASE=v1.1.0 REASON="nothing" ON_AUR=1.0.0-1 ISSUE="$stuck" report
+refute "not while the AUR has an older version" wrote '^issue close'
+tells PLAN=success ACTION=none BASE=v1.1.0 REASON="nothing" ON_GITHUB=v1.0.0 ISSUE="$stuck" report
+refute "nor while GitHub has no release of it" wrote '^issue close'
+tells MAJOR=true VERSION=2.0.0 CHECKS=success ask
 check "a major version asks for the owner's yes" wrote '^issue create --title A major version needs your yes --body Scratch 2.0.0 '
 check "with the pull request to merge" wrote 'open ours and tap Merge'
+refute "without a warning" wrote 'Wait with that'
+tells MAJOR=true VERSION=2.0.0 CHECKS=failure ask
+check "also when its checks failed, and says so" wrote 'Wait with that:.* its checks .failed'
+tells MAJOR=unknown VERSION= ISSUE="A major version needs your yes" ask
+check "and leaves the question while another release is on its way" test ! -s "$WROTE"
 tells MAJOR=false VERSION=1.1.0 ISSUE="A major version needs your yes" ask
 check "and stops asking once it is settled" wrote '^issue close 5'
 

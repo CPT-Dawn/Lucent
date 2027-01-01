@@ -62,8 +62,9 @@ Releases go out by themselves. [`security-release.yml`](.github/workflows/securi
 
 | What | When | What is in it |
 | --- | --- | --- |
-| `main` has a version that isn't tagged | At once. The owner merged the release pull request | `main` as it is |
 | The last release has a known vulnerability, and `main` has the fix | The same day | The last release with only the vulnerable crates updated |
+| The last release is tagged, but GitHub or the AUR doesn't have it | In the next run | The same commit again |
+| `main` has a version that isn't tagged | At once. The owner merged the release pull request | `main` as it is |
 | Something else that ships has changed | Once the last release is a week old | All of `main` |
 
 Ordinary changes wait for a week so that AUR users get one update with all of them instead of one per merge. Changes to CI, docs, tests and dev-dependencies never cause a release. `UNSHIPPED` in [`release_config.sh`](.github/scripts/release_config.sh) lists those paths.
@@ -71,15 +72,17 @@ Ordinary changes wait for a week so that AUR users get one update with all of th
 Every release goes through the same steps, one release at a time:
 
 1. The release is one commit with the new version and its [CHANGELOG.md](CHANGELOG.md) section. What you write under Unreleased becomes the section.
-2. That exact commit has to pass the tests, and its packages have to install and start on a clean Arch system. If anything fails, nothing is published and an issue asks for the owner. The next daily run tries again.
+2. That exact commit has to pass the tests, and its packages have to install and start on a clean Arch system. If one of these fails, nothing is published and an issue asks for the owner. The next daily run tries again.
 3. Then [`release-bin.yml`](.github/workflows/release-bin.yml) tags the commit, publishes the tarballs with a build attestation, and updates the `lucent` and `lucent-bin` AUR packages.
-4. The tag is merged back into `main`.
+4. [`bring_back.sh`](.github/scripts/bring_back.sh) merges the tag into `main`.
+
+When a run dies between two of these steps, the next one picks up there.
 
 The version follows the commits since the last release: a breaking change (`feat!:` or a `BREAKING CHANGE:` footer) makes it a major one, a `feat:` a minor one, anything else a patch.
 
 ### The release pull request
 
-[`release-pr.yml`](.github/workflows/release-pr.yml) keeps a pull request open that shows the next ordinary release. Nobody has to merge it. Merging it releases that version the same day.
+[`release-pr.yml`](.github/workflows/release-pr.yml) keeps a pull request open that shows the next ordinary release. Nobody has to merge it. Merging it releases that version the same day. If a security release or an undo takes that version number first, the pull request is opened again with the next one.
 
 A major version goes out only that way. An issue assigned to the owner links the pull request, and merging it is the whole approval. Until then security fixes still go out, and everything else waits.
 
@@ -89,7 +92,7 @@ Only RustSec vulnerabilities in crates the packages contain count, and `deny.tom
 
 ### When it stops
 
-An issue named "A release needs you" says why and what to do. It opens when a release fails, after three automatic releases in a week, when `main`'s dependencies have a vulnerability the last release doesn't, or when someone changed the release pull request by hand.
+An issue named "A release needs you" says why and what to do, and closes once the last release is on GitHub and in the AUR. It opens when a release fails, after three automatic releases in a week, when `main`'s dependencies have a vulnerability the last release doesn't, or when someone changed the release pull request by hand.
 
 ```sh
 gh workflow disable security-release.yml                     # stop every automatic release (enable turns it back on)
@@ -98,7 +101,7 @@ gh workflow run security-release.yml -f now=true             # release main with
 gh workflow run security-release.yml -f now=true -f dry_run=true   # build, test and install it, publish nothing
 ```
 
-An undo also pauses automatic releases until the release pull request is merged. Revert or pin what was bad on `main` before that.
+An undo also pauses automatic releases, security fixes included, until the release pull request is merged after it. Revert or pin what was bad on `main` before that.
 
 ### By hand
 

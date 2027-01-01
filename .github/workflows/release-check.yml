@@ -36,7 +36,7 @@ jobs:
         shell: bash
     steps:
       - name: Install tools
-        run: pacman -Syu --noconfirm --needed git jq rust cargo-deny git-cliff shellcheck
+        run: pacman -Syu --noconfirm --needed git github-cli jq rust cargo-deny git-cliff shellcheck
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,12 +47,14 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           cd .github/scripts
-          shellcheck -x release_lib.sh security_release.sh release_pr.sh release_issues.sh check_branch.sh start_installed.sh test_release_scripts.sh
+          shellcheck -x release_lib.sh security_release.sh release_pr.sh release_issues.sh bring_back.sh check_branch.sh start_installed.sh test_release_scripts.sh
 
       - name: Test
         run: .github/scripts/test_release_scripts.sh
 
       - name: Plan against the last release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           export OUT=/tmp/plan
           mkdir "$OUT"

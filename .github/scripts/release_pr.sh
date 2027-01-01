@@ -6,9 +6,10 @@
 #
 # Prints key=value lines for GITHUB_OUTPUT:
 #   ready    true when it prepared a release, current when the one prepared
-#            before still holds, false when there is nothing to release
+#            before still holds, false when there is nothing to release, wait
+#            while another release is on its way: leave everything as it is
 #   version  the version it prepared
-#   major    true when that version waits for the owner
+#   major    true when that version waits for the owner, unknown on wait
 set -euo pipefail
 # shellcheck source=release_lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/release_lib.sh"
@@ -16,11 +17,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/release_lib.sh"
 OUT=${OUT:-$(mktemp -d)}
 
 nothing() { echo "$1" >&2; echo "ready=false"; exit 0; }
+wait_for() { echo "$1" >&2; printf 'ready=wait\nmajor=unknown\n'; exit 0; }
 
 base=$(latest_tag)
 [ -n "$base" ] || nothing "nothing has been released yet"
-git merge-base --is-ancestor "$base" HEAD || nothing "$base isn't part of main yet"
-[ "v$(version_in .)" = "$base" ] || nothing "main is already at $(version_in .)"
+git merge-base --is-ancestor "$base" HEAD || wait_for "$base isn't part of main yet"
+[ "v$(version_in .)" = "$base" ] || wait_for "main is already at $(version_in .), which isn't released yet"
 
 ships_something_new "$base" || nothing "nothing that ships has changed since $base"
 new=$(next_version "$base")

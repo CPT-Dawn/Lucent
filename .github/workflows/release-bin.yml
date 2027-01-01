@@ -267,21 +267,31 @@ jobs:
             -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' --jq .sha)
           gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$tag" --silent
 
-      - name: Upload release assets
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REF: ${{ inputs.ref }}
+        working-directory: dist
         run: |
           set -euo pipefail
-          # An automatic release has no GitHub Release yet. One made with this
-          # token doesn't start this workflow again.
-          if [[ -n "$REF" ]] && ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "Lucent ${RELEASE_TAG#v}" --notes-file plan/notes.md
-          fi
-          cd dist
           sha256sum -c ./*.sha256
-          gh release upload "$RELEASE_TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
+          if [[ -z "$REF" ]]; then
+            gh release upload "$RELEASE_TAG" ./* --clobber
+            exit 0
+          fi
+          # An automatic release has no GitHub Release yet, unless this run
+          # finishes one. gh publishes it only once every file is attached, and
+          # published files never change: lucent-bin pins their checksums.
+          draft=$(gh release list --limit 100 --json tagName,isDraft --jq '.[] | select(.tagName == env.RELEASE_TAG).isDraft')
+          if [[ "$draft" == false ]]; then
+            echo "$RELEASE_TAG is published already."
+            exit 0
+          fi
+          if [[ "$draft" == true ]]; then gh release delete "$RELEASE_TAG" --yes; fi
+          # One made with this token doesn't start this workflow again.
+          gh release create "$RELEASE_TAG" ./* --verify-tag \
+            --title "Lucent ${RELEASE_TAG#v}" --notes-file ../plan/notes.md
 
   aur-source:
     name: Publish lucent
@@ -392,11 +402,6 @@ jobs:
 
           pkgver=$(awk -F= '/^pkgver=/{print $2}' PKGBUILD)
           pkgrel=$(awk -F= '/^pkgrel=/{print $2}' PKGBUILD)
-          # Starting an old run again must not take users back.
-          have=$(git show HEAD:PKGBUILD | awk -F= '/^pkgver=/{gsub(/ /, "", $2); print $2}')
-          if [[ "$(printf '%s\n%s\n' "$have" "$pkgver" | sort -V | tail -n1)" != "$pkgver" ]]; then
-            echo "The AUR already has $have, which is newer than $pkgver." >&2
-            exit 1
-          fi
+          ../.github/scripts/security_release.sh may-replace . "$pkgver"
           git commit -m "lucent-bin: update to ${pkgver}-${pkgrel}${HOW}"
           git push origin HEAD:master

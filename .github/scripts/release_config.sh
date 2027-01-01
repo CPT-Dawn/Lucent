@@ -5,6 +5,8 @@
 APP=Lucent
 SHIPPED_CRATE=Cargo.toml
 BUILD_WORKFLOW=release-bin.yml
+# The AUR packages a release updates. lucent-git follows main by itself.
+AUR_PACKAGES=(lucent lucent-bin)
 VERSIONED_DOCS=()
 # Changes to these never reach a package.
 UNSHIPPED=(.github .githooks docs assets bench tests '*.md' deny.toml)
@@ -47,6 +49,7 @@ link_changelog() { # FILE NEW PREVIOUS
   sed -i "s|^\[$3\]: .*|[$2]: https://github.com/CPT-Dawn/Lucent/releases/tag/v$2\n&|" "$1"
 }
 
-# What makes a release a major one besides a breaking commit. BASE is the last
-# release, HEAD is main. Lucent has no such rule.
+# What makes a release a major one besides a breaking commit: returns 0 for yes
+# and 1 for no, and anything else stops the release. BASE is the last release,
+# HEAD is main. Lucent has no such rule.
 also_major() { false; } # BASE

@@ -59,11 +59,13 @@ jobs:
           .github/scripts/release_pr.sh | tee -a "$GITHUB_OUTPUT"
 
       - name: Open or update the pull request
+        id: pr
         env:
           READY: ${{ steps.prepare.outputs.ready }}
         run: |
           # A fork can have a branch of this name too.
           pr=$(gh pr list --head release-next --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
+          if [ "$READY" = wait ]; then exit 0; fi
           if [ "$READY" = false ]; then
             if [ -n "$pr" ]; then gh pr close "$pr" --comment "Nothing is waiting for a release any more."; fi
             exit 0
@@ -93,7 +95,10 @@ jobs:
       # Merging is the owner's yes: the push starts cargo-deny, and after it
       # security-release.yml, which finds the new version on main.
       - name: Ask the owner about a major version
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         env:
           MAJOR: ${{ steps.prepare.outputs.major }}
           VERSION: ${{ steps.prepare.outputs.version }}
+          CHECKS: ${{ steps.pr.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: .github/scripts/release_issues.sh ask

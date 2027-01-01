@@ -11,6 +11,11 @@ export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[
 export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
 export GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 
+# In bash, a failure inside $(...) is ignored by default.
+shopt -s inherit_errexit
+
+REPO=${GITHUB_REPOSITORY:-CPT-Dawn/$APP}
+
 die() { echo "::error::$*" >&2; exit 1; }
 
 # The newest vX.Y.Z tag. Pre-releases don't count.
@@ -69,12 +74,18 @@ ships_something_new() { # BASE
 
 # The version HEAD should be released as: a breaking change makes it a major
 # release, a feature a minor one. Squashed commits are bullets in the message.
+# Loose about spelling: a major version taken for a minor one reaches users.
 next_version() { # BASE
-  local messages
+  local messages subjects own=0
   messages=$(git log --format='%s%n%b' "$1..HEAD")
-  if grep -qE '^([*-] )?[a-zA-Z]+(\([^)]*\))?!: |^BREAKING[ -]CHANGE: ' <<< "$messages" || also_major "$1"; then
+  subjects=$(git log --format=%s "$1..HEAD")
+  also_major "$1" || own=$?
+  [ "$own" -le 1 ] || die "also_major in release_config.sh failed (exit $own)"
+  if [ "$own" = 0 ] ||
+    grep -qiE '^[[:space:]]*([*-][[:space:]]+)?[a-z]+[[:space:]]*(\([^)]*\))?[[:space:]]*![[:space:]]*:' <<< "$messages" ||
+    grep -qiE '^[[:space:]]*([*-][[:space:]]+)?[*_]*BREAKING[ -]CHANGES?[*_]*[[:space:]]*(:|#|$)' <<< "$messages"; then
     awk -F. '{ print $1 + 1 ".0.0" }' <<< "${1#v}"
-  elif grep -qE '^feat(\([^)]*\))?: ' <<< "$(git log --format=%s "$1..HEAD")"; then
+  elif grep -qiE '^feat[[:space:]]*(\([^)]*\))?[[:space:]]*:' <<< "$subjects"; then
     awk -F. '{ print $1 "." $2 + 1 ".0" }' <<< "${1#v}"
   else
     next_patch "$1"
@@ -83,6 +94,35 @@ next_version() { # BASE
 
 # Whether NEW needs the owner's yes, coming from BASE.
 is_major() { [ "${1%%.*}" != "$(cut -d. -f1 <<< "${2#v}")" ]; } # NEW BASE
+
+# A release version, not 1.1.0-rc.1.
+is_plain() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+
+is_tagged() { git rev-parse --quiet --verify "refs/tags/v$1" > /dev/null; } # VERSION
+
+# This repository's open pull request from BRANCH. A fork can have a branch of
+# the same name. FIELD is number or url.
+own_pr() { # BRANCH FIELD
+  gh pr list --repo "$REPO" --head "$1" --state open --json "$2,isCrossRepository" \
+    --jq "[.[] | select(.isCrossRepository | not)][0].$2 // empty"
+}
+
+# Where the release TAG hasn't arrived yet: GitHub, or an AUR package. Prints
+# nothing once it is out everywhere.
+missing_from() { # TAG
+  local releases url="https://aur.archlinux.org/rpc/v5/info?" answer name have
+  releases=$(gh release list --repo "$REPO" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+  grep -qxF "$1" <<< "$releases" || echo "the GitHub release"
+  [ "${#AUR_PACKAGES[@]}" -gt 0 ] || return 0
+  for name in "${AUR_PACKAGES[@]}"; do url+="arg[]=$name&"; done
+  answer=$(curl --globoff --fail --silent --show-error --retry 3 "${url%&}")
+  jq -e '.type == "multiinfo"' <<< "$answer" > /dev/null || die "the AUR didn't answer: $answer"
+  for name in "${AUR_PACKAGES[@]}"; do
+    have=$(jq -r --arg name "$name" '.results[] | select(.Name == $name).Version' <<< "$answer")
+    have=${have#*:}
+    if [ -z "$have" ] || older "${have%-*}" "${1#v}"; then echo "the AUR package $name"; fi
+  done
+}
 
 # Commits release NEW of everything in DIR, a checkout of main.
 prepare_release() { # DIR NEW BASE

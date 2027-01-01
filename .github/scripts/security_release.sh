@@ -5,38 +5,53 @@
 #   security_release.sh undo v1.2.3      commit 1.2.3 again as a newer version
 #   security_release.sh may-publish v1.2.4 SHA   fails when that release is no
 #                                        longer the next one (a late re-run)
+#   security_release.sh may-replace DIR 1.2.4   fails when the AUR package
+#                                        checked out in DIR is newer than that
 #   security_release.sh merge-back v1.2.4   on main: record a release made here
 #
 # plan takes the first of these that applies:
-#   1. main already has a version that isn't tagged: the owner merged the release
-#      pull request. main is released as it is.
-#   2. The last release has a known vulnerability and main has the fix. The
+#   1. The last release has a known vulnerability and main has the fix. The
 #      release is the last one plus main's versions of the crates RustSec flags,
-#      and nothing else that is unreleased on main.
-#   3. Something that ships has changed, and the last release is a week old (or
+#      and nothing else that is unreleased on main. It never waits for main.
+#   2. The last release is tagged but isn't on GitHub and the AUR yet, because
+#      its run died. The same commit goes through again.
+#   3. The last release isn't part of main yet. Only the merge is left to do.
+#   4. main has a version that isn't tagged: the owner merged the release pull
+#      request. main is released as it is.
+#   5. Something that ships has changed, and the last release is a week old (or
 #      NOW is true). All of main is released, unless that is a major version:
 #      those wait for the owner to merge the release pull request.
 #
 # plan and undo work in a worktree and write to OUT: notes.md and tag.txt. They
 # print key=value lines for GITHUB_OUTPUT:
-#   action   release, hold (a person is needed: see reason) or none
+#   action   release, merge-back (the release is out, but not part of main), hold
+#            (a person is needed: see reason) or none
 #   kind     security, ordinary or undo
-#   version, tag, base, sha   the release, when there is one
+#   finish   true for a release that was tagged before
+#   base     the last release
+#   version, tag, sha   the release, when there is one
 set -euo pipefail
 # shellcheck source=release_lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/release_lib.sh"
 
 OUT=${OUT:-$(mktemp -d)}
-REPO=${GITHUB_REPOSITORY:-CPT-Dawn/$APP}
 RUN_URL=${RUN_URL:-https://github.com/$REPO/actions}
 NOW=${NOW:-false}
 MAX_PER_WEEK=3
 MERGE_IT="Merge the release pull request"
 
+BASE_TREE="" # the last release, checked out
+FOUND=""     # its vulnerabilities, before anything in it is changed
+URGENT=""    # why a fix on main can't be released on its own
+
 say() { echo "$*" >&2; }
 finish() { # ACTION REASON
-  say "$1: $2"
-  printf 'action=%s\nreason=%s\n' "$1" "$2"
+  local reason=$2
+  if [ "$1" = hold ] && [ -n "$FOUND" ]; then
+    reason="the last release has a known vulnerability ($(awk -F'\t' '{ print $3 " in " $1 " " $2 }' <<< "$FOUND" | listed)). $2"
+  fi
+  say "$1: $reason"
+  printf 'action=%s\nreason=%s\n' "$1" "$reason"
   exit 0
 }
 
@@ -124,11 +139,13 @@ ordinary_notes() { # DIR NEW
   : > "$OUT/trailers"
 }
 
-# Whether the owner merged the release pull request that gave main its version.
-# Only main's history and GitHub's own record count, not what a commit says.
-owner_merged_it() {
-  local commit number by
-  commit=$(git log -1 --first-parent --format=%H -G'^version = ' -- Cargo.toml)
+# The commit that gave main its version.
+version_commit() { git log -1 --first-parent --format=%H -G'^version = ' -- Cargo.toml; }
+
+# Whether COMMIT is a release pull request that the owner merged. Only GitHub's
+# own record counts, not what a commit says.
+owner_merged() { # COMMIT
+  local commit=$1 number by
   number=$(gh api "repos/$REPO/commits/$commit/pulls" --jq '[.[] | select(.merged_at != null and .head.ref == "release-next" and .head.repo.full_name == .base.repo.full_name)][0].number // empty') ||
     die "can't read which pull request $commit came from"
   [ -n "$number" ] || return 1
@@ -137,61 +154,82 @@ owner_merged_it() {
 }
 
 # Holds the release when main's dependencies are worse than the last release's.
-audit_main() { # BASE TREE_OF_BASE
-  local had has worse
-  had=$(vulnerabilities "$2")
+audit_main() { # BASE
+  local has worse
   has=$(vulnerabilities .)
-  worse=$(LC_ALL=C comm -13 <(cut -f1,3 <<< "$had" | LC_ALL=C sort -u) <(cut -f1,3 <<< "$has" | LC_ALL=C sort -u) | tr '\t' ' ' | paste -sd',')
+  worse=$(LC_ALL=C comm -13 <(cut -f1,3 <<< "$FOUND" | LC_ALL=C sort -u) <(cut -f1,3 <<< "$has" | LC_ALL=C sort -u) | tr '\t' ' ' | paste -sd',')
   [ -z "$worse" ] || finish hold "main has a vulnerability that $1 doesn't: $worse."
   cargo deny --config deny.toml --manifest-path "$SHIPPED_CRATE" check bans licenses sources >&2 ||
     finish hold "cargo-deny refuses main's dependencies (bans, licenses or sources)."
 }
 
+# A run that died after the tag leaves a release that not everybody gets. The
+# same commit goes through every step again: each skips what is done already.
+finish_release() { # BASE
+  local base=$1 missing message kind=ordinary tree
+  missing=$(missing_from "$base" | listed)
+  [ -n "$missing" ] || return 0
+  message=$(git for-each-ref --format='%(contents)' "refs/tags/$base")
+  grep -q '^Released automatically' <<< "$message" ||
+    finish hold "$base was tagged by hand but never reached $missing. Publish it (CONTRIBUTING.md, Releases)."
+  if grep -q '^Fixes: ' <<< "$message"; then kind=security; fi
+  if grep -q '^Undoes: ' <<< "$message"; then kind=undo; fi
+  tree=$(mktemp -d)/$APP
+  git worktree add --quiet --detach "$tree" "$base"
+  ordinary_notes "$tree" "${base#v}"
+  printf 'kind=%s\nfinish=true\n' "$kind"
+  describe "$tree" "${base#v}"
+  finish release "$base is tagged but never reached $missing"
+}
+
 # main has a version that isn't tagged yet: release that commit.
-release_main() { # BASE TREE_OF_BASE
-  local base=$1 new
+release_main() { # BASE
+  local base=$1 new needed commit
   new=$(version_in .)
-  if older "$new" "${base#v}"; then
-    finish hold "main is still at $new although $base is out. Re-run the job that brings $base back to main."
+  is_plain "$new" || finish hold "main is at $new, which isn't a plain version like 1.2.3. Nothing else on main is released until it is."
+  older "${base#v}" "$new" || finish hold "main is at $new although $base is out. Give it a newer version."
+  commit=$(version_commit)
+  if undid_a_release "$base" && ! git merge-base --is-ancestor "$base" "$commit^"; then
+    finish hold "$base undid a release after main got the version $new, so automatic releases are paused. Release it by hand once main no longer has what was bad (CONTRIBUTING.md, Releases)."
   fi
+  needed=$(next_version "$base")
   if is_major "$new" "$base"; then
-    owner_merged_it || finish hold "$new is a major version, and it didn't reach main through a release pull request that the owner merged. Release it by hand (CONTRIBUTING.md, Releases)."
-  elif is_major "$(next_version "$base")" "$base"; then
+    owner_merged "$commit" || finish hold "$new is a major version, and it didn't reach main through a release pull request that the owner merged. Release it by hand (CONTRIBUTING.md, Releases)."
+  elif is_major "$needed" "$base"; then
     finish hold "main is at $new, but it has a breaking change since $base. Give it a major version and release it by hand (CONTRIBUTING.md, Releases)."
   fi
-  audit_main "$base" "$2"
+  audit_main "$base"
   ordinary_notes . "$new"
   echo "kind=ordinary"
   describe . "$new"
   finish release "$new is on main and isn't released yet"
 }
 
-# Releases all of main, when it is time. URGENT says why it can't wait for the
-# week to end: a vulnerability that a new lockfile alone doesn't fix.
-release_ordinary() { # BASE TREE_OF_BASE [URGENT]
-  local base=$1 shipped=$2 urgent=${3:-} new tree author worse
-  if [ -n "$urgent" ]; then
-    worse=$(vulnerabilities . | cut -f1-3 | tr '\t' ' ' | paste -sd',')
-    [ -z "$worse" ] || finish hold "$urgent main still has $worse."
+# Releases all of main, when it is time. A fix that can't be released on its own
+# (URGENT) doesn't wait for the week to end.
+release_ordinary() { # BASE
+  local base=$1 new tree author left
+  if [ -n "$URGENT" ]; then
+    left=$(vulnerabilities . | cut -f1-3 | tr '\t' ' ' | paste -sd',')
+    [ -z "$left" ] || finish hold "$URGENT main still has $left."
   fi
-  git merge-base --is-ancestor "$base" HEAD || finish hold "$base isn't part of main. Re-run the job that brings it back."
   ships_something_new "$base" || finish none "nothing that ships has changed since $base"
   new=$(next_version "$base")
   if undid_a_release "$base"; then
     finish hold "$base undid a release, so automatic releases are paused. $MERGE_IT to start them again with $new, once main no longer has what was bad."
   fi
   if is_major "$new" "$base"; then
-    [ -z "$urgent" ] || finish hold "$urgent The fix is in $new, a major version. $MERGE_IT to release it."
+    [ -z "$URGENT" ] || finish hold "$URGENT The fix is in $new, a major version. $MERGE_IT to release it."
     finish none "$new is a major version and waits for the owner to merge the release pull request"
   fi
-  if [ -z "$urgent" ] && [ "$NOW" != true ] && [ "$(date +%s)" -lt "$(due "$base")" ]; then
+  if [ -z "$URGENT" ] && [ "$NOW" != true ] && [ "$(date +%s)" -lt "$(due "$base")" ]; then
     finish none "$new waits until $base is a week old, on $(date -u -d "@$(due "$base")" +%F)"
   fi
-  too_many
+  if too_many; then finish hold "$TOO_MANY"; fi
   if author=$(git log -1 --format=%ae origin/release-next 2> /dev/null) && [ "$author" != "$GIT_AUTHOR_EMAIL" ]; then
     finish hold "someone has changed the release pull request by hand. $MERGE_IT to release $new as it says there, or delete its branch release-next."
   fi
-  audit_main "$base" "$shipped"
+  audit_main "$base"
 
   tree=$(mktemp -d)/$APP
   git worktree add --quiet --detach "$tree" HEAD
@@ -204,49 +242,64 @@ release_ordinary() { # BASE TREE_OF_BASE [URGENT]
 
 undid_a_release() { grep -q '^Undoes: ' <<< "$(git for-each-ref --format='%(contents)' "refs/tags/$1")"; } # TAG
 
-# Stops here when the AUR has had enough releases for a week.
+# Whether the AUR has had enough releases for a week.
+TOO_MANY="there were already $MAX_PER_WEEK or more automatic releases in the last 7 days."
 too_many() {
   local recent
   recent=$(git for-each-ref --format='%(creatordate:unix) %(contents)' 'refs/tags/v*' |
     awk -v since="$(($(date +%s) - 7 * 86400))" '/^[0-9]+ / { day = $1 } /^Released automatically/ && day > since { n++ } END { print n + 0 }')
-  [ "$recent" -lt "$MAX_PER_WEEK" ] || finish hold "there were already $recent automatic releases in the last 7 days."
+  [ "$recent" -ge "$MAX_PER_WEEK" ]
 }
 
 plan() {
-  local base found tree crate old id title new stray
+  local base version
   base=$(latest_tag)
   [ -n "$base" ] || finish none "nothing has been released yet"
-  tree=$(mktemp -d)/$APP
   echo "base=$base"
-  git worktree add --quiet --detach "$tree" "$base"
-  if [ "v$(version_in .)" != "$base" ]; then release_main "$base" "$tree"; fi
+  BASE_TREE=$(mktemp -d)/$APP
+  git worktree add --quiet --detach "$BASE_TREE" "$base"
+  FOUND=$(vulnerabilities "$BASE_TREE")
 
-  found=$(vulnerabilities "$tree")
-  [ -n "$found" ] || release_ordinary "$base" "$tree"
-  say "$base ships:"; say "$found"
-  if undid_a_release "$base"; then
-    finish hold "$base has a known vulnerability, but it undid a release, so automatic releases are paused. $MERGE_IT to start them again, once main no longer has what was bad."
+  if [ -n "$FOUND" ]; then
+    say "$base ships:"; say "$FOUND"
+    if ! undid_a_release "$base"; then release_fix "$base"; fi
   fi
-  too_many
+  finish_release "$base"
+  if ! git merge-base --is-ancestor "$base" HEAD; then
+    printf 'version=%s\ntag=%s\n' "${base#v}" "$base"
+    finish merge-back "$base isn't part of main yet"
+  fi
+  version=$(version_in .)
+  if [ "v$version" != "$base" ]; then release_main "$base"; fi
+  release_ordinary "$base"
+}
+
+# Releases the last release with only its vulnerable crates updated. Returns
+# when main has no fix, or sets URGENT when the fix can't go out like that.
+release_fix() { # BASE
+  local base=$1 tree=$BASE_TREE left crate old id title new stray
 
   # Move each flagged crate to the version main has.
   : > "$OUT/fixes.tsv"
   while IFS=$'\t' read -r crate old id title; do
     new=$(version_on_main "$crate" "$old")
     if [ -z "$new" ]; then
-      release_ordinary "$base" "$tree" "$base has $id in $crate $old, which needs more than a new lockfile version."
+      URGENT="$id in $crate $old needs more than a new lockfile version."
+      return 0
     fi
     if ! older "$old" "$new"; then
       say "$id in $crate $old has no fix on main yet"
-      release_ordinary "$base" "$tree"
+      return 0
     fi
     printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$title" "$crate" "$old" "$new" >> "$OUT/fixes.tsv"
-  done <<< "$found"
+  done <<< "$FOUND"
   while IFS=$'\t' read -r crate old new; do
     # An earlier crate may have brought this one along.
     grep -qxF "$crate@$old" <<< "$(locked < "$tree/Cargo.lock")" || continue
-    cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$crate@$old" --precise "$new" ||
-      release_ordinary "$base" "$tree" "$base has a vulnerability in $crate $old, which can't move to $new without other changes."
+    if ! cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$crate@$old" --precise "$new"; then
+      URGENT="$crate $old can't move to $new without other changes."
+      return 0
+    fi
   done < <(cut -f3-5 "$OUT/fixes.tsv" | sort -u)
 
   # Companions come along (zbus brings zbus_macros). Each must be a version
@@ -256,11 +309,15 @@ plan() {
     [ -n "$new" ] && cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$stray" --precise "$new" || true
   done < <(strays "$tree" "$base")
   stray=$(strays "$tree" "$base" | paste -sd' ')
-  [ -z "$stray" ] || release_ordinary "$base" "$tree" "The fix for $base alone would bring versions main never tested ($stray)."
+  if [ -n "$stray" ]; then
+    URGENT="The fix for $base alone would bring versions main never tested ($stray)."
+    return 0
+  fi
   [ "$(git -C "$tree" diff --name-only)" = Cargo.lock ] || die "the update changed more than Cargo.lock"
 
-  found=$(vulnerabilities "$tree" | cut -f1-3 | tr '\t' ' ' | paste -sd',')
-  [ -z "$found" ] || release_ordinary "$base" "$tree"
+  left=$(vulnerabilities "$tree" | cut -f1-3 | tr '\t' ' ' | paste -sd',')
+  if [ -n "$left" ]; then say "main still has $left"; return 0; fi
+  if too_many; then URGENT=$TOO_MANY; return 0; fi
 
   workflows_from_main "$tree"
   commit_in "$tree" "fix(deps): update $(cut -f3 "$OUT/fixes.tsv" | listed) for $(cut -f1 "$OUT/fixes.tsv" | listed)
@@ -319,21 +376,58 @@ may_publish() { # TAG SHA
   fi
 }
 
+# Starting an old run again must not take AUR users back either. A package that
+# has never been published has no PKGBUILD yet.
+may_replace() { # DIR NEW
+  local have
+  git -C "$1" rev-parse --quiet --verify HEAD:PKGBUILD > /dev/null || return 0
+  have=$(git -C "$1" show HEAD:PKGBUILD | awk -F= '/^pkgver=/ { gsub(/ /, "", $2); print $2 }')
+  if older "$2" "$have"; then die "the AUR already has $have, which is newer than $2."; fi
+}
+
+# Gives up main's version VERSION, which is merged but not released: its
+# changelog section is unreleased again.
+unprepare() { # VERSION
+  awk -v head="## [$1]" -v link="[$1]: " '
+    index($0, link) == 1 { next }
+    /^## \[?Unreleased\]?$/ { open = 1 }
+    index($0, head) == 1 { if (!open) print "## Unreleased"; next }
+    { print }' CHANGELOG.md > CHANGELOG.md.new
+  mv CHANGELOG.md.new CHANGELOG.md
+}
+
 # On a checkout of main: makes the tag part of main's history, so that git
 # describe, git-cliff and the next version all know about it. main's own code
 # and lockfile stay as they are; only the version and the changelog change.
 merge_back() {
-  local tag=$1 new=${1#v} previous section
+  local tag=$1 new=${1#v} mine message version previous section
   if git merge-base --is-ancestor "$tag" HEAD; then say "$tag is part of main already"; return; fi
+  mine=$(version_in .)
+  message=$(git for-each-ref --format='%(contents)' "refs/tags/$tag")
   git merge --quiet --strategy ours --no-ff --no-commit "$tag"
-  previous=$(grep -o '^## \[[0-9][^]]*\]' CHANGELOG.md | head -n1 | tr -d '#[] ')
+  # A version that was merged on main but not released gives way to a security
+  # release of the same number, and to any undo: what it has is offered again.
+  if { ! is_tagged "$mine" && grep -q '^Undoes: ' <<< "$message"; } ||
+    { [ "$mine" = "$new" ] && grep -qE '^(Fixes|Undoes): ' <<< "$message"; }; then
+    unprepare "$mine"
+    set_version . "$new"
+  elif older "$mine" "$new"; then
+    set_version . "$new"
+  fi
+  # Also the releases before this one that never came back.
   section=$(mktemp)
+  while read -r version; do
+    if ! is_tagged "$version" || grep -qF "## [$version]" CHANGELOG.md; then continue; fi
+    previous=""
+    while read -r previous; do
+      if older "$previous" "$version"; then break; fi
+    done < <(sed -n 's/^## \[\([0-9][^]]*\)\].*/\1/p' CHANGELOG.md)
+    changelog_section <(git show "$tag:CHANGELOG.md") "$version" > "$section"
+    add_changelog . "$section" "$version" "$previous"
+  done < <(git show "$tag:CHANGELOG.md" | sed -n 's/^## \[\([0-9][^]]*\)\].*/\1/p' | sort -V)
+  grep -qF "## [$new]" CHANGELOG.md || die "$tag has no changelog section"
   changelog_section <(git show "$tag:CHANGELOG.md") "$new" > "$section"
-  [ -s "$section" ] || die "$tag has no changelog section"
-  # main has it already when the release pull request was merged meanwhile.
-  if ! grep -qF "## [$new]" CHANGELOG.md; then add_changelog . "$section" "$new" "$previous"; fi
   drop_released CHANGELOG.md "$section"
-  if older "$(version_in .)" "$new"; then set_version . "$new"; fi
   git add --all
   commit_in . "chore(release): bring $tag back to main"
 }
@@ -342,6 +436,7 @@ case "${1:-}" in
   plan) plan ;;
   undo) undo "${2:?a tag}" ;;
   may-publish) may_publish "${2:?a tag}" "${3:?a commit}" ;;
+  may-replace) may_replace "${2:?a checkout of the AUR package}" "${3:?a version}" ;;
   merge-back) merge_back "${2:?a tag}" ;;
   *) sed -n '2,/^set -euo/s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac
