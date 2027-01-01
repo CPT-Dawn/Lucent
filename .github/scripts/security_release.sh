@@ -58,9 +58,7 @@ version_on_main() { # NAME OLD
 }
 
 commit_in() { # DIR MESSAGE
-  git -C "$1" -c user.name='github-actions[bot]' \
-    -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-    -c commit.gpgsign=false commit --quiet --all --message "$2"
+  git -C "$1" -c commit.gpgsign=false commit --quiet --all --message "$2"
 }
 
 # Bumps the version in TREE, writes its changelog section and commits both.

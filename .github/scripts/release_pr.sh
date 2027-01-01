@@ -64,8 +64,7 @@ take_unreleased CHANGELOG.md > "$OUT/unreleased.md"
 prepared_section "$new" "$OUT/unreleased.md" "$OUT/updates" > "$OUT/section.md"
 add_changelog . "$OUT/section.md" "$new" "${base#v}"
 set_version . "$new"
-git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-  -c commit.gpgsign=false commit --quiet --all --message "$(release_subject "$new")"
+git -c commit.gpgsign=false commit --quiet --all --message "$(release_subject "$new")"
 
 release_subject "$new" > "$OUT/title"
 {

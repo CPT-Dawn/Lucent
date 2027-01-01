@@ -6,6 +6,11 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=release_config.sh
 source "$here/release_config.sh"
 
+# A runner has no git identity, and a merge needs one as much as a commit does.
+export GIT_AUTHOR_NAME='github-actions[bot]' GIT_COMMITTER_NAME='github-actions[bot]'
+export GIT_AUTHOR_EMAIL='41898282+github-actions[bot]@users.noreply.github.com'
+export GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+
 die() { echo "::error::$*" >&2; exit 1; }
 
 # The newest vX.Y.Z tag. Pre-releases don't count.

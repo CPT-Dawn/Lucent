@@ -11,6 +11,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export HOME="$work" GIT_CONFIG_NOSYSTEM=1
+git() { command git -c user.name=T -c user.email=t@example.com "$@"; }
 failures=0
 check() { # DESCRIPTION COMMAND...
   local what=$1
@@ -48,8 +49,8 @@ project() {
   mkdir -p "$work/project/src" "$work/project/.github/scripts"
   cd "$work/project"
   git init --quiet --initial-branch main
-  git config user.name T
-  git config user.email t@example.com
+  # Like a runner: nobody has told git who they are.
+  git config user.useConfigOnly true
   printf '[package]\nname = "scratch"\nversion = "1.0.0"\nedition = "2021"\n\n[dependencies]\nitoa = "1"\n' > Cargo.toml
   echo 'fn main() {}' > src/main.rs
   printf '# Changelog\n\n## [1.0.0] - 2026-01-01\n\n- First.\n' > CHANGELOG.md
