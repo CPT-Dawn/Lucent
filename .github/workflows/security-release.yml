@@ -100,14 +100,14 @@ jobs:
           .github/scripts/security_release.sh "$@" | tee -a "$GITHUB_OUTPUT"
           if [ -f "$OUT/notes.md" ]; then cat "$OUT/notes.md" >> "$GITHUB_STEP_SUMMARY"; fi
 
-      - name: Push the release commit
+      - name: Let the other jobs fetch the release commit
         if: steps.plan.outputs.action == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.plan.outputs.sha }}
         run: |
           gh auth setup-git
-          git push --force origin "$SHA:refs/heads/security-release"
+          .github/scripts/security_release.sh carry "$SHA"
 
       - if: steps.plan.outputs.action == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -192,6 +192,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UNDO: ${{ inputs.undo }}
           PLAN: ${{ needs.plan.result }}
           ACTION: ${{ needs.plan.outputs.action }}
           KIND: ${{ needs.plan.outputs.kind }}

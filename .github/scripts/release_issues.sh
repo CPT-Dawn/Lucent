@@ -4,6 +4,7 @@
 #   release_issues.sh report   after a run of security-release.yml. Takes its
 #                              PLAN, ACTION, KIND, REASON, BASE, VERSION, TAG,
 #                              RELEASE (the job's result), MERGE_BACK, RUN_URL
+#                              and UNDO, the version it was asked to undo to
 #   release_issues.sh ask      after a run of release-pr.yml: a major version
 #                              waits for the owner. Takes MAJOR (true, false or
 #                              unknown), VERSION, CHECKS (the result of its
@@ -41,8 +42,29 @@ tag_exists() { # TAG
   grep -qxF "refs/tags/$1" <<< "$refs"
 }
 
+# Sets MISSING to where TAG hasn't arrived. An issue opens all the same when the
+# AUR is down.
+look_for() { # TAG
+  if ! MISSING=$(missing_from "$1" | listed); then
+    MISSING="some places (the AUR couldn't be read, so look there whether it has $1)"
+  fi
+}
+
 report() {
-  local stuck="A release needs you" pr body missing again="The next daily run tries again."
+  local stuck="A release needs you" pr body again="The next daily run tries again." MISSING=""
+  # No other run does an undo again, and no other run closes this.
+  if [ -n "${UNDO:-}" ] && { [ "$PLAN" != success ] || { [ "$RELEASE" != success ] && ! tag_exists "$TAG"; }; }; then
+    tell "An undo needs you" "Going back to $UNDO [failed]($RUN_URL). Nothing was published, so users still have the release you wanted to undo, and automatic releases go on.
+
+Nothing tries this again by itself. Run it again:
+
+\`\`\`sh
+gh workflow run security-release.yml -f undo=$UNDO
+\`\`\`
+
+Close this yourself once $UNDO is out again under a newer number."
+    return
+  fi
   if [ "$PLAN" != success ]; then
     tell "$stuck" "The check for a release [failed]($RUN_URL). Nothing was released. $again This closes itself once it works."
     return
@@ -53,9 +75,9 @@ report() {
       tell "$stuck" "Nothing was released: $REASON ${pr:+The release pull request is $pr. }See [the run]($RUN_URL)."
       return ;;
     none)
-      if [ -n "$BASE" ]; then missing=$(missing_from "$BASE" | listed); else missing=""; fi
-      if [ -n "$missing" ]; then
-        tell "$stuck" "$BASE never reached $missing. See [the run]($RUN_URL). $again"
+      if [ -n "$BASE" ]; then look_for "$BASE"; fi
+      if [ -n "$MISSING" ]; then
+        tell "$stuck" "$BASE never reached $MISSING. See [the run]($RUN_URL). $again"
       else
         settle "$stuck" "Settled: $REASON."
       fi
@@ -66,8 +88,8 @@ report() {
           tell "$stuck" "$TAG [failed its checks]($RUN_URL), so nothing was published and the AUR still has the last release. $again"
           return
         fi
-        missing=$(missing_from "$TAG" | listed)
-        tell "$stuck" "$TAG is tagged, but its release [stopped halfway]($RUN_URL)${missing:+ and never reached $missing}. $again It picks up where this one stopped, and so does *Re-run failed jobs* there."
+        look_for "$TAG"
+        tell "$stuck" "$TAG is tagged, but its release [stopped halfway]($RUN_URL)${MISSING:+ and never reached $MISSING}. $again It picks up where this one stopped, and so does *Re-run failed jobs* there."
         return
       fi ;;
   esac

@@ -88,7 +88,7 @@ A major version goes out only that way. An issue assigned to the owner links the
 
 ### Security fixes
 
-Only RustSec vulnerabilities in crates the packages contain count, and `deny.toml` can ignore one with a reason. The release takes the last one, changes those crates in `Cargo.lock` to what `main` uses, and bumps the patch version. The commit also takes `main`'s workflow files, because GitHub won't let a workflow push older ones. When the fix needs more than `Cargo.lock`, all of `main` is released that day instead.
+Only RustSec vulnerabilities in crates the packages contain count, and `deny.toml` can ignore one with a reason. The release takes the last one, changes those crates in `Cargo.lock` to what `main` uses, and bumps the patch version. The commit also takes `main`'s workflow files, because GitHub won't let a workflow push older ones. When the fix needs more than `Cargo.lock`, all of `main` is released that day instead. Each crate that can be fixed is, whatever the others need, and the release notes name what stays open.
 
 ### When it stops
 
@@ -100,6 +100,8 @@ gh workflow run security-release.yml -f undo=v2.2.1          # ship that version
 gh workflow run security-release.yml -f now=true             # release main without waiting for the week to end
 gh workflow run security-release.yml -f now=true -f dry_run=true   # build, test and install it, publish nothing
 ```
+
+When an undo fails before it has published anything, an issue named "An undo needs you" says so. Nothing tries an undo again by itself and nothing closes that issue, so run the command again and close it.
 
 An undo also pauses automatic releases, security fixes included, until the release pull request is merged after it. Revert or pin what was bad on `main` before that.
 

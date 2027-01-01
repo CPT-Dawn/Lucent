@@ -10,6 +10,9 @@ set -euo pipefail
 scripts=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# The scripts make temporary folders too, and a runner would throw them away.
+mkdir "$work/tmp"
+export TMPDIR="$work/tmp"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export HOME="$work" GIT_CONFIG_NOSYSTEM=1
 git() { command git -c user.name=T -c user.email=t@example.com "$@"; }
@@ -63,22 +66,28 @@ chmod +x "$work/bin/gh"
 export GITHUB_REPOSITORY=owner/scratch
 
 # Flags every BAD_CRATE (itoa) up to patch version BAD_PATCH in the lockfile next
-# to the manifest, and as another advisory those from BAD_FROM on.
+# to the manifest, and as another advisory those from BAD_FROM on. OPEN_CRATE has
+# a third one in every version that starts with OPEN_IN.
 cat > "$work/bin/cargo-deny" <<'STUB'
 #!/usr/bin/env bash
 args=$*
 while [ $# -gt 0 ]; do [ "$1" = --manifest-path ] && manifest=$2; shift; done
 case " $args " in *" bans "*) exit "${BAD_LICENSE:-0}" ;; esac
 [ "${BREAK_AUDIT:-}" ] && { echo '{"type":"log"}' >&2; exit 1; }
-crate=${BAD_CRATE:-itoa}
-found=$(awk -F'"' -v crate="$crate" '/^name = /{n=$2} /^version = /&&n==crate{print $2}' "$(dirname "$manifest")/Cargo.lock")
+version_of() { awk -F'"' -v crate="$1" '/^name = /{n=$2} /^version = /&&n==crate{print $2}' "$(dirname "$manifest")/Cargo.lock"; }
 status=0
-flag() { # ID
+flag() { # CRATE VERSION ID
   status=1
-  echo "{\"type\":\"diagnostic\",\"fields\":{\"code\":\"vulnerability\",\"graphs\":[{\"Krate\":{\"name\":\"$crate\",\"version\":\"$found\"}}],\"advisory\":{\"id\":\"$1\",\"title\":\"Bad \`digits\`\"}}}" >&2
+  echo "{\"type\":\"diagnostic\",\"fields\":{\"code\":\"vulnerability\",\"graphs\":[{\"Krate\":{\"name\":\"$1\",\"version\":\"$2\"}}],\"advisory\":{\"id\":\"$3\",\"title\":\"Bad \`digits\`\"}}}" >&2
 }
-if [ -n "$found" ] && [ "${found##*.}" -le "${BAD_PATCH:-0}" ]; then flag RUSTSEC-0000-0001; fi
-if [ -n "$found" ] && [ "${found##*.}" -ge "${BAD_FROM:-999}" ]; then flag RUSTSEC-0000-0002; fi
+crate=${BAD_CRATE:-itoa}
+found=$(version_of "$crate")
+if [ -n "$found" ] && [ "${found##*.}" -le "${BAD_PATCH:-0}" ]; then flag "$crate" "$found" RUSTSEC-0000-0001; fi
+if [ -n "$found" ] && [ "${found##*.}" -ge "${BAD_FROM:-999}" ]; then flag "$crate" "$found" RUSTSEC-0000-0002; fi
+if [ -n "${OPEN_CRATE:-}" ]; then
+  found=$(version_of "$OPEN_CRATE")
+  case "$found" in "${OPEN_IN:-}"?*) flag "$OPEN_CRATE" "$found" RUSTSEC-0000-0003 ;; esac
+fi
 echo '{"type":"summary","fields":{}}' >&2
 exit $status
 STUB
@@ -330,7 +339,13 @@ the old one is gone" "fix: a bullet
 
 * BREAKING CHANGE: the old one is gone" "fix: several
 
-BREAKING CHANGES: the old ones are gone"; do
+BREAKING CHANGES: the old ones are gone" "feat: a
+
+BREAKING: the old one is gone" "feat: b
+
+BREAKING CHANGE the old one is gone" "feat: c
+
+BREAKING old configs no longer load" "✨ feat!: new config" "chore-x!: new config" ":sparkles: feat!: new config"; do
   project
   git commit --quiet --allow-empty -m "$message"
   run security_release.sh plan
@@ -467,6 +482,48 @@ ON_AUR=0.9.0-1 run security_release.sh plan
 check "a release tagged by hand isn't finished by itself" because 'was tagged by hand'
 ON_AUR=0.9.0-1 BAD_PATCH=7 run security_release.sh plan
 check "and doesn't keep a security fix back" says tag v1.0.1
+
+project
+git tag -a v1.0.1 -m "Scratch 1.0.1"
+run security_release.sh plan
+check "main may not stay older than the last release" because 'main is at 1.0.0 although v1.0.1 is out'
+
+# One crate has a fix, and another that comes before it in the list has none.
+two_crates() {
+  project
+  git reset --quiet --hard v1.0.0
+  git tag -d v1.0.0 > /dev/null
+  echo 'cfg-if = "1"' >> Cargo.toml
+  cargo update --quiet --workspace
+  git commit --quiet -am "feat: another crate"
+  git tag -a v1.0.0 -m "Scratch 1.0.0"
+  cargo update --quiet -p itoa --precise 1.0.10
+  git commit --quiet -am "fix(deps): update itoa"
+}
+two_crates
+BAD_PATCH=7 OPEN_CRATE=cfg-if run security_release.sh plan
+check "a crate without a fix doesn't hold back one that has it" says kind security
+check "the fix is in" itoa_in "$(value sha)" 1.0.10
+check "the run says what stays open" because 'still open: RUSTSEC-0000-0003 in cfg-if 1'
+check "so do the notes" grep -q 'Still open:.* RUSTSEC-0000-0003 in cfg-if 1' "$work/plan/notes.md"
+check "and the tag" grep -q '^Stays open: RUSTSEC-0000-0003' "$work/plan/tag.txt"
+refute "which doesn't call it fixed" grep -q '^Fixes:.*0003' "$work/plan/tag.txt"
+git tag -a v1.0.1 -F "$work/plan/tag.txt" "$(value sha)"
+run security_release.sh merge-back v1.0.1
+BAD_PATCH=7 OPEN_CRATE=cfg-if run security_release.sh plan
+check "what stays open releases nothing again" says action none
+
+two_crates
+sed -i 's/^cfg-if = .*/cfg-if = "0.1"/' Cargo.toml
+cargo update --quiet --workspace
+git commit --quiet -am "fix(deps): an older cfg-if"
+BAD_PATCH=7 OPEN_CRATE=cfg-if OPEN_IN=1. run security_release.sh plan
+check "nor does a crate whose fix needs all of main" says kind security
+git tag -a v1.0.1 -F "$work/plan/tag.txt" "$(value sha)"
+run security_release.sh merge-back v1.0.1
+BAD_PATCH=7 OPEN_CRATE=cfg-if OPEN_IN=1. run security_release.sh plan
+check "the next run releases main for that one" says kind ordinary
+check "without waiting for the week to end" says action release
 
 # main has a version that can't be released. A security fix doesn't wait for it.
 project
@@ -631,7 +688,7 @@ ends() { # VAR=VALUE...
   git switch --quiet main
   git fetch --quiet origin
   git reset --quiet --hard origin/main
-  env PAUSE=0 "$@" .github/scripts/bring_back.sh v1.1.0 > /dev/null 2>&1
+  env PAUSE=0 "$@" .github/scripts/bring_back.sh "${ENDED:-v1.1.0}" > /dev/null 2>&1
 }
 on_origin() { [ -n "$(git ls-remote --heads origin "refs/heads/$1")" ]; }
 check "a run that failed its checks has nothing to bring back" ends DRY_RUN=false
@@ -651,7 +708,38 @@ sed -i '0,/^version = "1.1.0"/s//version = "1.2.0"/' Cargo.toml
 git commit --quiet -am "chore(release): v1.2.0 (#7)"
 git push --quiet origin HEAD:main
 ends DRY_RUN=false
+refute "a run that merged nothing starts no other one" wrote '^workflow run security-release.yml'
+security_fix() { # BASE NEW TRAILER
+  git switch --quiet --detach "v$1"
+  sed -i "0,/^version = .*/s//version = \"$2\"/" Cargo.toml
+  cargo update --quiet --workspace
+  sed -i "0,/^## \\[/s//## [$2] - now\\n\\n- Fix $2.\\n\\n&/" CHANGELOG.md
+  git commit --quiet -am "chore(release): v$2"
+  git tag -a "v$2" -m "Released automatically" -m "Fixes: X
+$3"
+}
+security_fix 1.1.0 1.1.1 ""
+ENDED=v1.1.1 ends DRY_RUN=false
 check "a version merged meanwhile is released next" wrote '^workflow run security-release.yml'
+ENDED=v1.1.1 ends DRY_RUN=false
+refute "but not again by each run that only retries the AUR" wrote '^workflow run security-release.yml'
+git tag -a v1.2.0 -m "Released automatically" origin/main
+security_fix 1.2.0 1.2.1 ""
+ENDED=v1.2.1 ends DRY_RUN=false
+refute "nothing is next when main has nothing merged" wrote '^workflow run security-release.yml'
+security_fix 1.2.1 1.2.2 "Stays open: RUSTSEC-0000-0003 in cfg-if 1.0.0"
+ENDED=v1.2.2 ends DRY_RUN=false
+check "unless a vulnerability is still open" wrote '^workflow run security-release.yml'
+
+# The release commit gets to GitHub once. Another push could be refused.
+git switch --quiet main
+.github/scripts/security_release.sh carry "$(git rev-parse HEAD)" > /dev/null 2>&1
+check "the other jobs can fetch a release commit" on_origin security-release
+git push --quiet origin --delete security-release
+printf '#!/bin/sh\nexit 1\n' > "$work/origin.git/hooks/pre-receive"
+chmod +x "$work/origin.git/hooks/pre-receive"
+check "one that has its tag isn't pushed again" .github/scripts/security_release.sh carry "$(git rev-parse 'v1.1.0^{commit}')"
+refute "a refused push is an error" .github/scripts/security_release.sh carry "$(git rev-parse HEAD)"
 
 # An old run may not replace a newer AUR package.
 aur="$work/aur"
@@ -668,7 +756,7 @@ refute "an older one can't" .github/scripts/security_release.sh may-replace "$au
 project
 tells() { # VAR=VALUE... COMMAND
   : > "$WROTE"
-  env "${@:1:$#-1}" RUN_URL=run .github/scripts/release_issues.sh "${*: -1}"
+  env "${@:1:$#-1}" RUN_URL=run .github/scripts/release_issues.sh "${*: -1}" 2> "$work/err"
 }
 stuck="A release needs you"
 ready=(PLAN=success ACTION=release KIND=ordinary BASE=v1.0.0 VERSION=1.1.0 TAG=v1.1.0)
@@ -683,6 +771,10 @@ git tag -a v1.1.0 -m "Released automatically"
 tells "${ready[@]}" RELEASE=failure ON_GITHUB=v1.0.0 ON_AUR=1.0.0-1 MERGE_BACK=success report
 refute "a tag without its GitHub release isn't called unpublished" wrote 'nothing was published'
 check "but stopped halfway, and where" wrote 'stopped halfway.*never reached the AUR package scratch-bin, the GitHub release'
+tells "${ready[@]}" RELEASE=failure AUR_SAYS=error MERGE_BACK=success report
+check "an AUR that is down doesn't keep the issue from opening" wrote "^issue create --title $stuck .*the AUR couldn't be read"
+tells PLAN=success ACTION=none BASE=v1.1.0 REASON="nothing" AUR_SAYS=error ISSUE="$stuck" report
+check "nor is that issue closed then" wrote "^issue edit 5 .*the AUR couldn't be read"
 tells "${ready[@]}" RELEASE=failure ON_AUR=1.0.0-1 MERGE_BACK=success report
 check "a failed AUR push says what is missing" wrote 'never reached the AUR package scratch-bin\.'
 tells "${ready[@]}" RELEASE=success MERGE_BACK=success report
@@ -697,6 +789,22 @@ tells "${ready[@]}" KIND=security RELEASE=success MERGE_BACK=success report
 check "a security release says so" wrote '^issue create --title Scratch 1.1.0 was released automatically'
 tells PLAN=failure ACTION= BASE= report
 check "a broken check asks for the owner" wrote "^issue create --title $stuck "
+undone="An undo needs you"
+tells UNDO=v1.0.0 PLAN=failure ACTION= BASE= TAG= RELEASE=skipped report
+check "an undo that can't be planned asks for the owner" wrote "^issue create --title $undone "
+check "and says how to run it again" wrote 'gh workflow run security-release.yml -f undo=v1.0.0'
+tells UNDO=v1.0.0 "${ready[@]}" KIND=undo VERSION=1.1.1 TAG=v1.1.1 RELEASE=skipped MERGE_BACK=success report
+check "so does one that fails its checks" wrote "^issue create --title $undone "
+refute "without a promise that it runs again by itself" wrote 'The next daily run tries again'
+tells PLAN=success ACTION=none BASE=v1.1.0 REASON="nothing" ISSUE="$undone" report
+refute "a later run doesn't close that" wrote '^issue close'
+tells UNDO=v1.0.0 "${ready[@]}" KIND=undo RELEASE=failure ON_AUR=1.0.0-1 MERGE_BACK=success report
+check "an undo that has its tag is finished by the next run" wrote "^issue create --title $stuck .*stopped halfway"
+workflow="$scripts/../workflows/security-release.yml"
+# shellcheck disable=SC2016 # GitHub's syntax
+check "the workflow tells the report about the undo" grep -qF 'UNDO: ${{ inputs.undo }}' <(sed -n '/^  report:/,$p' "$workflow")
+# shellcheck disable=SC2016
+check "and never pushes the release commit any other way" test "$(grep -c 'security_release.sh carry "$SHA"' "$workflow") $(grep -c 'refs/heads/security-release' "$workflow")" = "1 0"
 tells PLAN=success ACTION=hold REASON="Because." report
 check "a held release says why, and links our own pull request" wrote 'Because. The release pull request is ours\.'
 tells PLAN=success ACTION=none BASE=v1.1.0 REASON="nothing" ISSUE="$stuck" report
@@ -724,6 +832,8 @@ run release_pr.sh
 check "docs alone prepare no release" says ready false
 run security_release.sh plan
 check "and release nothing" says reason "nothing that ships has changed since v1.0.0"
+
+check "the scripts leave nothing behind elsewhere" test -n "$(ls "$work/tmp")"
 
 echo
 if ((failures)); then echo "$failures check(s) failed" >&2; exit 1; fi

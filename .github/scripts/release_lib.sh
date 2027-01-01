@@ -77,15 +77,18 @@ ships_something_new() { # BASE
 # Loose about spelling: a major version taken for a minor one reaches users.
 next_version() { # BASE
   local messages subjects own=0
+  # A bullet, a quote, markup or an emoji may come first.
+  local mark='^[^[:alnum:]]*' colon='[[:space:]]*:'
+  local type="$mark"'([^[:space:]]+[[:space:]]+)?[^[:alnum:]]*[[:alnum:]][[:alnum:]_/.-]*[[:space:]]*(\([^)]*\))?[[:space:]]*'
   messages=$(git log --format='%s%n%b' "$1..HEAD")
   subjects=$(git log --format=%s "$1..HEAD")
   also_major "$1" || own=$?
   [ "$own" -le 1 ] || die "also_major in release_config.sh failed (exit $own)"
-  if [ "$own" = 0 ] ||
-    grep -qiE '^[[:space:]]*([*-][[:space:]]+)?[a-z]+[[:space:]]*(\([^)]*\))?[[:space:]]*![[:space:]]*:' <<< "$messages" ||
-    grep -qiE '^[[:space:]]*([*-][[:space:]]+)?[*_]*BREAKING[ -]CHANGES?[*_]*[[:space:]]*(:|#|$)' <<< "$messages"; then
+  if [ "$own" = 0 ] || grep -qiE "$type!$colon" <<< "$messages" ||
+    grep -qE "$mark"'BREAKING([^[:alnum:]]|$)' <<< "$messages" ||
+    grep -qiE "$mark"'breaking([ -]changes?([^[:alnum:]]|$)|[*_]*[[:space:]]*(:|$))' <<< "$messages"; then
     awk -F. '{ print $1 + 1 ".0.0" }' <<< "${1#v}"
-  elif grep -qiE '^feat[[:space:]]*(\([^)]*\))?[[:space:]]*:' <<< "$subjects"; then
+  elif grep -qiE "$mark"'feat[[:space:]]*(\([^)]*\))?[[:space:]]*:' <<< "$subjects"; then
     awk -F. '{ print $1 "." $2 + 1 ".0" }' <<< "${1#v}"
   else
     next_patch "$1"
@@ -111,11 +114,11 @@ own_pr() { # BRANCH FIELD
 # nothing once it is out everywhere.
 missing_from() { # TAG
   local releases url="https://aur.archlinux.org/rpc/v5/info?" answer name have
-  releases=$(gh release list --repo "$REPO" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName')
+  releases=$(gh release list --repo "$REPO" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName') || die "can't list the releases"
   grep -qxF "$1" <<< "$releases" || echo "the GitHub release"
   [ "${#AUR_PACKAGES[@]}" -gt 0 ] || return 0
   for name in "${AUR_PACKAGES[@]}"; do url+="arg[]=$name&"; done
-  answer=$(curl --globoff --fail --silent --show-error --retry 3 "${url%&}")
+  answer=$(curl --globoff --fail --silent --show-error --retry 3 "${url%&}") || die "can't read the AUR"
   jq -e '.type == "multiinfo"' <<< "$answer" > /dev/null || die "the AUR didn't answer: $answer"
   for name in "${AUR_PACKAGES[@]}"; do
     have=$(jq -r --arg name "$name" '.results[] | select(.Name == $name).Version' <<< "$answer")

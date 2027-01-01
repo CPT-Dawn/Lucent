@@ -24,7 +24,8 @@ if ! is_tagged "${tag#v}"; then echo "$tag was not released."; exit 0; fi
 
 git switch --quiet --force-create release-back
 "$here/security_release.sh" merge-back "$tag"
-# Nothing to merge when main itself was released.
+merged=false
+# Nothing to merge when main itself was released, or an earlier try did it.
 if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
   git push --quiet --force origin release-back
   number=$(own_pr release-back number)
@@ -43,10 +44,17 @@ if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
     sleep "${PAUSE:-10}"
   done
   [ "$state" = MERGED ] || die "pull request #$number did not merge"
+  merged=true
 fi
 drop_branch
 
 # Closes the release pull request, or starts the next one.
 start release-pr.yml
-# A version that was merged on main while a security fix went first is next.
-if ! is_tagged "$(version_in .)"; then start security-release.yml; fi
+# A version that was merged on main while a security fix went first is next, and
+# so is a fix that only all of main has. Only after a merge: a run that changed
+# nothing would start the next one without end.
+if [ "$merged" = true ]; then
+  if ! is_tagged "$(version_in .)" || grep -q '^Stays open: ' <<< "$(git for-each-ref --format='%(contents)' "refs/tags/$tag")"; then
+    start security-release.yml
+  fi
+fi

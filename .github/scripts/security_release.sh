@@ -3,6 +3,8 @@
 #
 #   security_release.sh plan             is a release due? Then commit it
 #   security_release.sh undo v1.2.3      commit 1.2.3 again as a newer version
+#   security_release.sh carry SHA        push the release commit to the branch
+#                                        security-release, for the other jobs
 #   security_release.sh may-publish v1.2.4 SHA   fails when that release is no
 #                                        longer the next one (a late re-run)
 #   security_release.sh may-replace DIR 1.2.4   fails when the AUR package
@@ -43,6 +45,7 @@ MERGE_IT="Merge the release pull request"
 BASE_TREE="" # the last release, checked out
 FOUND=""     # its vulnerabilities, before anything in it is changed
 URGENT=""    # why a fix on main can't be released on its own
+WHY=""       # why try_fix left a crate as it was
 
 say() { echo "$*" >&2; }
 finish() { # ACTION REASON
@@ -75,13 +78,14 @@ vulnerabilities() {
        (.fields.advisory.title | gsub("[`@<>|*_\\[\\]\\\\[:cntrl:]]"; ""))] | @tsv' "$log" | LC_ALL=C sort -u
 }
 
-# The version main has of NAME that Cargo could move OLD to.
-version_on_main() { # NAME OLD
+# The version LOCKFILE has of NAME that Cargo could move OLD to.
+version_in_lock() { # LOCKFILE NAME OLD
   local have
   while read -r have; do
-    if [ "$(compat "$have")" = "$(compat "$2")" ]; then echo "$have"; return; fi
-  done < <(locked < Cargo.lock | sed -n "s/^$1@//p" | sort -rV)
+    if [ "$(compat "$have")" = "$(compat "$3")" ]; then echo "$have"; return; fi
+  done < <(locked < "$1" | sed -n "s/^$2@//p" | sort -rV)
 }
+version_on_main() { version_in_lock Cargo.lock "$1" "$2"; } # NAME OLD
 
 commit_in() { # DIR MESSAGE
   git -C "$1" -c commit.gpgsign=false commit --quiet --all --message "$2"
@@ -274,66 +278,102 @@ plan() {
   release_ordinary "$base"
 }
 
-# Releases the last release with only its vulnerable crates updated. Returns
-# when main has no fix, or sets URGENT when the fix can't go out like that.
-release_fix() { # BASE
-  local base=$1 tree=$BASE_TREE left crate old id title new stray
+# "crate, versions Cargo sees as one, advisory" for each vulnerability on stdin:
+# the same one before and after an update.
+flaws() {
+  local crate version id _
+  while IFS=$'\t' read -r crate version id _; do
+    if [ -n "$crate" ]; then printf '%s\t%s\t%s\n' "$crate" "$(compat "$version")" "$id"; fi
+  done | LC_ALL=C sort -u
+}
 
-  # Move each flagged crate to the version main has.
-  : > "$OUT/fixes.tsv"
-  while IFS=$'\t' read -r crate old id title; do
-    new=$(version_on_main "$crate" "$old")
-    if [ -z "$new" ]; then
-      URGENT="$id in $crate $old needs more than a new lockfile version."
-      return 0
-    fi
-    if ! older "$old" "$new"; then
-      say "$id in $crate $old has no fix on main yet"
-      return 0
-    fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$title" "$crate" "$old" "$new" >> "$OUT/fixes.tsv"
-  done <<< "$FOUND"
-  while IFS=$'\t' read -r crate old new; do
-    # An earlier crate may have brought this one along.
-    grep -qxF "$crate@$old" <<< "$(locked < "$tree/Cargo.lock")" || continue
-    if ! cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$crate@$old" --precise "$new"; then
-      URGENT="$crate $old can't move to $new without other changes."
-      return 0
-    fi
-  done < <(cut -f3-5 "$OUT/fixes.tsv" | sort -u)
-
-  # Companions come along (zbus brings zbus_macros). Each must be a version
-  # main has too, so nothing ships that main never tested.
-  while read -r stray; do
-    new=$(version_on_main "${stray%@*}" "${stray#*@}")
-    [ -n "$new" ] && cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$stray" --precise "$new" || true
-  done < <(strays "$tree" "$base")
-  stray=$(strays "$tree" "$base" | paste -sd' ')
-  if [ -n "$stray" ]; then
-    URGENT="The fix for $base alone would bring versions main never tested ($stray)."
+# Moves CRATE, flagged at version OLD, to the version main has. On return WHY is
+# empty, or says why the crate had to stay as it was. Then URGENT is set too if
+# releasing all of main could fix it.
+try_fix() { # TREE BASE CRATE OLD
+  local tree=$1 base=$2 crate=$3 old=$4 new stray before left
+  WHY=""
+  new=$(version_on_main "$crate" "$old")
+  if [ -z "$new" ]; then
+    WHY="needs more than a new lockfile version"
+  elif ! older "$old" "$new"; then
+    WHY="has no fix on main yet"
     return 0
   fi
-  [ "$(git -C "$tree" diff --name-only)" = Cargo.lock ] || die "the update changed more than Cargo.lock"
+  before=$(mktemp)
+  cp "$tree/Cargo.lock" "$before"
+  if [ -z "$WHY" ] && ! cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$crate@$old" --precise "$new"; then
+    WHY="can't move to $new without other changes"
+  fi
+  if [ -z "$WHY" ]; then
+    # Companions come along (zbus brings zbus_macros). Each must be a version
+    # main has too, so nothing ships that main never tested.
+    while read -r stray; do
+      new=$(version_on_main "${stray%@*}" "${stray#*@}")
+      [ -n "$new" ] && cargo update --quiet --manifest-path "$tree/Cargo.toml" -p "$stray" --precise "$new" || true
+    done < <(strays "$tree" "$base")
+    stray=$(strays "$tree" "$base" | paste -sd' ')
+    if [ -n "$stray" ]; then WHY="would bring versions main never tested ($stray)"; fi
+  fi
+  if [ -n "$WHY" ]; then
+    URGENT="$crate $old $WHY."
+  else
+    left=$(vulnerabilities "$tree")
+    left=$(LC_ALL=C comm -13 <(flaws <<< "$FOUND") <(flaws <<< "$left"))
+    if [ -n "$left" ]; then WHY="has another vulnerability in main's version"; fi
+  fi
+  if [ -n "$WHY" ]; then cp "$before" "$tree/Cargo.lock"; fi
+}
 
-  left=$(vulnerabilities "$tree" | cut -f1-3 | tr '\t' ' ' | paste -sd',')
-  if [ -n "$left" ]; then say "main still has $left"; return 0; fi
+# Releases the last release with only its vulnerable crates updated: each one
+# that main has a fix for, whatever the others need. Returns when there is none,
+# or when the fix can't go out like that (URGENT).
+release_fix() { # BASE
+  local base=$1 tree=$BASE_TREE left crate old id title new open=""
+  while read -r crate old; do
+    # An earlier crate may have brought this one along.
+    grep -qxF "$crate@$old" <<< "$(locked < "$tree/Cargo.lock")" || continue
+    try_fix "$tree" "$base" "$crate" "$old"
+    if [ -n "$WHY" ]; then say "$crate $old $WHY"; fi
+  done < <(cut -f1,2 <<< "$FOUND" | tr '\t' ' ' | sort -u)
+
+  left=$(vulnerabilities "$tree" | flaws)
+  : > "$OUT/fixes.tsv"
+  while IFS=$'\t' read -r crate old id title; do
+    if grep -qxF "$crate"$'\t'"$(compat "$old")"$'\t'"$id" <<< "$left"; then
+      open+="$id in $crate $old"$'\n'
+      continue
+    fi
+    new=$(version_in_lock "$tree/Cargo.lock" "$crate" "$old")
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$title" "$crate" "$old" "${new:-none}" >> "$OUT/fixes.tsv"
+  done <<< "$FOUND"
+  [ -s "$OUT/fixes.tsv" ] || return 0
+  open=$(sed '/^$/d' <<< "$open" | listed)
+  [ "$(git -C "$tree" diff --name-only)" = Cargo.lock ] || die "the update changed more than Cargo.lock"
   if too_many; then URGENT=$TOO_MANY; return 0; fi
 
   workflows_from_main "$tree"
   commit_in "$tree" "fix(deps): update $(cut -f3 "$OUT/fixes.tsv" | listed) for $(cut -f1 "$OUT/fixes.tsv" | listed)
 
 $(cut -f1,2 "$OUT/fixes.tsv" | sed 's/\t/: /')"
-  echo "Fixes: $(cut -f1 "$OUT/fixes.tsv" | sort -u | paste -sd' ')" > "$OUT/trailers"
+  {
+    echo "Fixes: $(cut -f1 "$OUT/fixes.tsv" | sort -u | paste -sd' ')"
+    if [ -n "$open" ]; then echo "Stays open: $open"; fi
+  } > "$OUT/trailers"
   {
     echo "**Automatic security release.** This is ${base#v} with only these packages updated. Nothing else that is unreleased on \`main\` is in it."
     echo
     echo "| Package | Update | Fixes |"
     echo "| --- | --- | --- |"
     awk -F'\t' '{ printf "| %s | %s → %s | [%s](https://rustsec.org/advisories/%s.html): %s |\n", $3, $4, $5, $1, $1, $2 }' "$OUT/fixes.tsv"
+    if [ -n "$open" ]; then
+      echo
+      echo "**Still open:** $open. This version has it as much as the last one."
+    fi
   } > "$OUT/notes.md"
   echo "kind=security"
   release_commit "$tree" "$(next_patch "$base")" "${base#v}"
-  finish release "$base ships $(cut -f1 "$OUT/fixes.tsv" | sort -u | paste -sd' '), fixed on main"
+  finish release "$base ships $(cut -f1 "$OUT/fixes.tsv" | sort -u | paste -sd' '), fixed on main${open:+; still open: $open}"
 }
 
 # Versions in TREE's lockfile that are neither in the release BASE nor on main.
@@ -364,6 +404,14 @@ undo() {
   echo "kind=undo"
   release_commit "$tree" "$new" "${bad#v}"
   finish release "$good ships again in place of $bad"
+}
+
+# The other jobs check the commit out by its SHA, so something on GitHub has to
+# hold it. A release that is being finished has its tag. Pushing that commit to a
+# branch again could be refused, when main's workflow files have changed since.
+carry() { # SHA
+  if [ -n "$(git tag --points-at "$1")" ]; then say "a tag holds $1"; return 0; fi
+  git push --force origin "$1:refs/heads/security-release"
 }
 
 # Releases don't overlap, but an old run can be started again after a newer one.
@@ -435,6 +483,7 @@ merge_back() {
 case "${1:-}" in
   plan) plan ;;
   undo) undo "${2:?a tag}" ;;
+  carry) carry "${2:?a commit}" ;;
   may-publish) may_publish "${2:?a tag}" "${3:?a commit}" ;;
   may-replace) may_replace "${2:?a checkout of the AUR package}" "${3:?a version}" ;;
   merge-back) merge_back "${2:?a tag}" ;;
