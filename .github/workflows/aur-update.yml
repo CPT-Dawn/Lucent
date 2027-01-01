@@ -26,13 +26,12 @@ jobs:
 
       - name: Resolve release tag
         shell: bash
+        # Passed as a variable, so a typed tag can't run as shell code.
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            tag="${{ github.event.inputs.tag }}"
-          else
-            tag="${{ github.event.release.tag_name }}"
-          fi
+          tag="$RELEASE_TAG"
 
           if [[ -z "$tag" ]]; then
             echo "Release tag is empty" >&2
