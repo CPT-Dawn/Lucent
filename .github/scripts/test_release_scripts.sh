@@ -238,7 +238,10 @@ run security_release.sh merge-back v1.1.0
 check "and only that leaves it" test "$(sed -n '/^## Unreleased/,/^## \[1.1.0\]/p' CHANGELOG.md | paste -sd'|')" = "## Unreleased||### Added||- Another.||### Fixed||- A bug.||## [1.1.0] - now"
 check "the released line is listed once" test "$(grep -c '^- A feature' CHANGELOG.md)" = 1
 
-RELEASED="" project
+RELEASED="$(date -u -d '7 days ago' +%FT23:59:59Z)" project
+run security_release.sh plan
+check "a week is counted in days, so the daily run doesn't miss it by an hour" says tag v1.1.0
+RELEASED="$(date -u -d '6 days ago' +%FT00:00:00Z)" project
 run security_release.sh plan
 check "a younger release keeps main waiting" says action none
 NOW=true run security_release.sh plan

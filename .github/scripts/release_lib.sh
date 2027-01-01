@@ -21,8 +21,9 @@ latest_tag() {
 # The day (in seconds) the release TAG was made.
 made() { git for-each-ref --format='%(creatordate:unix)' "refs/tags/$1"; }
 
-# An ordinary release goes out once the last one is a week old.
-due() { echo $(($(made "$1") + 7 * 86400)); } # BASE
+# An ordinary release goes out a week after the last one. Counted in days: the
+# daily run comes a little before the hour at which it released a week ago.
+due() { echo $((($(made "$1") / 86400 + 7) * 86400)); } # BASE
 
 next_patch() { awk -F. '{ print $1 "." $2 "." $3 + 1 }' <<< "${1#v}"; }
 

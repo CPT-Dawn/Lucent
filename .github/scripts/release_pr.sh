@@ -39,7 +39,7 @@ release_subject "$new" > "$OUT/title"
   if [ "$major" = true ]; then
     echo "**$new is a major version, so it waits for you.** Merging this is your yes: it then releases itself, once it has passed the tests and installed on a clean Arch system."
   else
-    echo "Everything that ships and has changed since $base. It releases itself in the first daily run after $(date -u -d "@$(due "$base")" +%F), when $base is a week old, and nothing is needed from you. To release it today, merge this."
+    echo "Everything that ships and has changed since $base. It releases itself in the daily run of $(date -u -d "@$(due "$base")" +%F), a week after $base, and nothing is needed from you. To release it today, merge this."
   fi
   echo
   changelog_section CHANGELOG.md "$new" | trimmed | sed 's/^## /### /'
